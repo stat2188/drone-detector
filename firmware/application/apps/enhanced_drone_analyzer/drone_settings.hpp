@@ -170,6 +170,11 @@ private:
     // inside one physical emission; uncheck = legacy raw path)
     ui::Checkbox check_spectrum_envelope_;
 
+    // Width of that same envelope: radius 1..4 → 3/5/7/9-tap window (±r FFT
+    // BINS in the detector, ±r CHART COLUMNS on the sweep chart — divergence
+    // documented at DroneDisplay::set_smooth_radius). Shape block, row 9.
+    ui::NumberField field_spectrum_smooth_;
+
     // Median filter toggle
     ui::Checkbox check_median_enabled_;
 

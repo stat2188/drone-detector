@@ -274,7 +274,7 @@ Key Structures:
     uint32_t display_color                // 4B (RGBA)
     MovementTrend trend                   // 1B
 
-  ScanConfig (~367 bytes):
+  ScanConfig (~369 bytes):
     (-1B SRAM: uint32 sweep_det_win_start/end_mhz[4][5] = 160B
      replaces FreqHz sweep_exceptions[4][5] + radius = 161B; a FreqRangeHz
      (2×u64) array would be 320B and break the 512B static_assert)
@@ -289,6 +289,8 @@ Key Structures:
     uint32 sweep_det_win_start/end_mhz[4][5]  // detection windows (From/To, MHz mirror)
     bool dwell_enabled, confirm_count_enabled, noise_blacklist_enabled
     bool spectrum_detection_enabled, median_enabled
+    bool spectrum_envelope_enabled     // spatial envelope kill switch (Env)
+    uint8_t spectrum_smooth_radius     // envelope width, 2r+1 taps (Smt:), 1..4
     uint8_t spectrum_margin/min_width/max_width/sharpness/ratio/valley/flatness/symmetry
     bool mahalanobis_enabled
     uint8_t mahalanobis_threshold_x10
@@ -306,7 +308,7 @@ Key Structures:
     bool kurtosis_enabled, adaptive_cfar_enabled
     uint8_t rssi_decrease_cycles, freq_match_radius_mhz
 
-  SettingsStruct (~360 bytes):
+  SettingsStruct (~362 bytes):
     Mirrors ScanConfig fields + display-only settings (spectrum_visible, etc.)
     + SD card persistence metadata
 
@@ -1437,7 +1439,7 @@ Key BSS Structures:
   s_scanner           — DroneScanner (tracked_drones_[25], incl. envelope_buf_[256],
                        cfar_hist_buf_[256])
   s_scanner_thread    — ScannerThread (wa_[2048])
-  g_workspace_cfg     — ScanConfig (368 bytes)
+  g_workspace_cfg     — ScanConfig (370 bytes)
   g_workspace_settings — SettingsStruct (360 bytes)
   s_dd                — DroneDisplay file-scope display buffers: spectrum_sort
                        [256] + 6 x 240 B (composite/sweep2 persist + sort +

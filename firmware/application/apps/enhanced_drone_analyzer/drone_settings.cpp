@@ -176,6 +176,8 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
         // Row 7 — shape filter: flatness / symmetry
         {{UI_POS_X(0), UI_POS_Y(7)}, "Flat:", Color::white()},
         {{UI_POS_X(8), UI_POS_Y(7)}, "Sym:", Color::white()},
+        // Row 9 — envelope width (radius of the "Env" envelope above)
+        {{UI_POS_X(0), UI_POS_Y(9)}, "Smt:", Color::white()},
     })
     // NOTE ON THE LAYOUT
     // ------------------
@@ -323,6 +325,13 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
     // small=true (16x16): the row geometry above assumes the small glyph;
     // the former small=false (24x24) painted past the 240 px screen edge.
     , check_spectrum_envelope_({UI_POS_X(23), UI_POS_Y(7)}, 4, "Env", true)
+    // Envelope WIDTH ("Smt:", radius 1..4 → 3/5/7/9-tap). FREE row 9
+    // (verified: no widget at UI_POS_Y(9); preview starts at row 10, y 160).
+    // Label X(0)..X(40), field X(6) = 48..56 px — disjoint rects on the row,
+    // both 16 px tall, focus order preserved (row 8 → 9 → 10).
+    , field_spectrum_smooth_({UI_POS_X(6), UI_POS_Y(9)}, 1,
+                             {SPECTRUM_SMOOTH_RADIUS_MIN, SPECTRUM_SMOOTH_RADIUS_MAX},
+                             1, ' ')
     , check_median_enabled_({UI_POS_X(15), UI_POS_Y(8)}, 4, "Md+", true)
     // Threat shelf fields: length 4 — the range includes 4-glyph values
     // ("-120"); a 3-char field would paint outside its rect and leave stale
@@ -389,6 +398,7 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
         &check_shape_bypass_,
         &check_robust_width_floor_,
         &check_spectrum_envelope_,
+        &field_spectrum_smooth_,
         &check_median_enabled_,
         &field_cfar_mode_,
         &field_cfar_ref_cells_,
@@ -659,6 +669,17 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
         settings_dirty_ = true;
     };
 
+    // Smoothing radius — the width knob for the SAME envelope the "Env"
+    // checkbox gates. Range already enforces 1..4; clamp defensively against
+    // out-of-range pushes. 0 is deliberately unreachable (that is what the
+    // Env checkbox's OFF state means).
+    field_spectrum_smooth_.on_change = [this](int32_t v) {
+        if (v < SPECTRUM_SMOOTH_RADIUS_MIN) v = SPECTRUM_SMOOTH_RADIUS_MIN;
+        if (v > SPECTRUM_SMOOTH_RADIUS_MAX) v = SPECTRUM_SMOOTH_RADIUS_MAX;
+        settings_.spectrum_smooth_radius = static_cast<uint8_t>(v);
+        settings_dirty_ = true;
+    };
+
     // CFAR callbacks
     field_cfar_mode_.on_change_ctx = this;
     field_cfar_mode_.on_change = [](void* ctx, size_t, int32_t v) {
@@ -856,6 +877,10 @@ void DroneSettingsView::apply_settings_to_ui() noexcept {
     check_shape_bypass_.set_value(settings_.shape_bypass_enabled);
     check_robust_width_floor_.set_value(settings_.robust_width_floor_enabled);
     check_spectrum_envelope_.set_value(settings_.spectrum_envelope_enabled);
+    // trigger_change=false: the init pass must not mark the view "already
+    // modified" (same rationale as field_shape_sim_pct_).
+    field_spectrum_smooth_.set_value(
+        static_cast<int32_t>(settings_.spectrum_smooth_radius), false);
     check_median_enabled_.set_value(settings_.median_enabled);
     check_mahalanobis_.set_value(settings_.mahalanobis_enabled);
     field_mahalanobis_threshold_.set_value(static_cast<int32_t>(settings_.mahalanobis_threshold_x10));
@@ -922,6 +947,7 @@ void DroneSettingsView::set_shape_filter_visibility(bool visible) noexcept {
     check_shape_bypass_.hidden(!visible);
     check_robust_width_floor_.hidden(!visible);
     check_spectrum_envelope_.hidden(!visible);
+    field_spectrum_smooth_.hidden(!visible);
     check_median_enabled_.hidden(!visible);
     // CFAR fields are also gated by spectrum detection
     field_cfar_mode_.hidden(!visible);

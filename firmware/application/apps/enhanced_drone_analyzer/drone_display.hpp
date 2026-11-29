@@ -344,7 +344,7 @@ public:
         }
         for (size_t i = 0; i < n; ++i) gate_verdicts_[i] = verdicts[i];
         gate_verdict_count_ = n;
-        invalidate_bands_for_gate_overlay();
+        invalidate_bands_full_repaint();
     }
 
     /** @brief Set gate overlay limits for spectrum visualization.
@@ -357,21 +357,49 @@ public:
     void set_gate_overlay(const GateOverlay& overlay) noexcept {
         if (std::memcmp(&gate_overlay_, &overlay, sizeof(overlay)) == 0) return;
         gate_overlay_ = overlay;
-        invalidate_bands_for_gate_overlay();
+        invalidate_bands_full_repaint();
     }
 
-    /** @brief Raise a FULL band repaint for a gate-overlay change.
+    /** @brief Set the smoothing-line radius for BOTH sweep bands.
+     *  @param radius In CHART COLUMNS (window 2r+1); 0 = raw vertex connector
+     *         (the pre-feature white line, byte-for-byte).
+     *  @note Divergence (6): the detector applies the same NUMBER in FFT BINS
+     *       (78.125 kHz each; ScanConfig::spectrum_smooth_radius) while the
+     *       chart renders whole COLUMNS (range/240 ≈ 1.25-2.5 MHz on the
+     *       shipped 300-600 MHz windows = 16-32 bins/column). A bin-scale
+     *       envelope is sub-pixel at that zoom, so the line draws the SAME
+     *       max-envelope operator at display granularity: line >= the exact
+     *       bin-domain mirror (it never UNDERSTATES the smoothing), but it is
+     *       an upper-bound rendering, not a pixel-exact projection. The
+     *       detector's own invariants (SEGMENT-LOCAL DC gap, monotone raising)
+     *       are untouched.
+     *  @note CHANGE-DETECTED: a real change calls invalidate_bands_full_repaint()
+     *       — the bar shadows do NOT depend on the radius, so without this the
+     *       incremental path would repaint nothing and keep a stale line.
+     *  Stack: 0 B. SRAM: 1 B member. No heap, no FP.
+     */
+    void set_smooth_radius(uint8_t radius) noexcept {
+        if (radius > SPECTRUM_SMOOTH_RADIUS_MAX) radius = SPECTRUM_SMOOTH_RADIUS_MAX;
+        if (radius == smooth_radius_) return;
+        smooth_radius_ = radius;
+        invalidate_bands_full_repaint();
+    }
+
+    /** @brief Raise a FULL band repaint (invalidate the incremental shadows).
+     *  @note Shared by three producers of non-shadowed overlay state: gate
+     *        verdicts/limits (glyphs have no shadow) and the smoothing-line
+     *        radius (the line = f(radius) while the bar shadows are not).
      *  @note DIRTY_SPEC ALONE IS NOT ENOUGH in single-band mode: paint() feeds
      *        the incremental renderer there, and that renderer only escalates
      *        to render_composite_full_band() when a band shadow is invalid
-     *        (layout/floor/title snapshots). Markers have no shadow of their
-     *        own, so the ONLY way to erase the previous marker set is the full
+     *        (layout/floor/title snapshots). Markers/lines have no shadow of
+     *        their own, so the ONLY way to erase the previous set is the full
      *        path's chart clear — invalidating both band shadows forces it,
      *        exactly like set_detection_windows() does for the title strip.
      *  @note Pair with DIRTY_SPEC so paint() classifies the update as a full
      *        spectrum update and render_dual_composite() takes its full branch.
      */
-    void invalidate_bands_for_gate_overlay() noexcept {
+    void invalidate_bands_full_repaint() noexcept {
         band1_.shadow_valid = false;
         band2_.shadow_valid = false;
         dirty_flags_ |= DIRTY_SPEC;
@@ -670,6 +698,11 @@ private:
     // Normal mode: 0 (show all). Sweep mode: SWEEP_DISPLAY_NOISE_MARGIN (8).
     uint8_t min_color_power_{0};
 
+    // White smoothing-line radius in CHART COLUMNS (0 = raw vertex line).
+    // Pushed change-detected per sweep pass from
+    // DroneScannerUI::update_sweep_pair_display(); 1 B of the heap view.
+    uint8_t smooth_radius_{0};
+
     // Spectrum shape filter params (from Settings: margin, min_width, max_width)
     // Used only for syncing from config when user changes settings via set_spectrum_shape_params()
     uint8_t spectrum_shape_margin_{0};
@@ -721,9 +754,11 @@ private:
     bool sweep2_noise_floor_valid_{false};
 
     /**
-     * @brief Envelope state for connecting bar tops with a white trace.
+     * @brief Envelope state for connecting the WHITE SMOOTHING-LINE trace
+     *        points (line_y) across columns.
      * @note Used by render_composite_full_band(); the partial-band path
-     *       mirrors the same draw order inline.
+     *       replays the same state machine inline (over EVERY column, so the
+     *       connector at a redrawn column has a valid predecessor).
      * @note Stack: ~6 bytes when embedded in caller.
      */
     struct EnvelopeState {
@@ -734,15 +769,23 @@ private:
     };
 
     /**
-     * @brief Draw a single bar column and update the envelope trace.
-     * @note Envelope only draws on above-threshold bars, eliminating the
-     *       sub-threshold white dot line bug that existed in render_composite().
+     * @brief Draw one bar column, then the white smoothing line AT THIS
+     *        column (the line is drawn directly over the raw bar).
+     * @note The bar keeps its own threshold-gated colour; the line is drawn
+     *       only where line_power >= threshold (a SUPERSET of bar-active at
+     *       any radius, since line = max(window) >= bar), eliminating the
+     *       sub-threshold white dot line bug of the original render_composite().
      * @param x Screen X coordinate
-     * @param y Bar top Y coordinate (chart_start_y + chart_height - bar_height)
-     * @param bar_height Bar height in pixels
+     * @param y Bar top Y (chart_start_y + chart_height - bar_height)
+     * @param bar_height Bar height in pixels (>= 1)
      * @param color Bar color (RGB), or COLOR_BACKGROUND if below threshold
-     * @param state Envelope state (updated in-place)
-     * @note Stack: ~0 bytes (all state in EnvelopeState ref). Flash: ~200 bytes.
+     * @param line_y Y of the smoothed trace point (line power mapped with the
+     *        SAME floor/scale formula as the bar)
+     * @param line_active line_power >= display threshold
+     * @param state EnvelopeState of the LINE series (replayed every column)
+     * @note Radius 0 ⇒ line_y == y and line_active ⇔ color != BACKGROUND ⇒
+     *       byte-identical rendering to the pre-feature connector.
+     * @note Stack: ~16 bytes. Flash: ~200 bytes. No heap, no FP.
      */
     void draw_bar_with_envelope(
         Painter& painter,
@@ -750,6 +793,8 @@ private:
         uint16_t y,
         uint16_t bar_height,
         uint32_t color,
+        uint16_t line_y,
+        bool line_active,
         EnvelopeState& state
     ) noexcept;
 

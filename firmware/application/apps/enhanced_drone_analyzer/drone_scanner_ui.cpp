@@ -2019,6 +2019,16 @@ void DroneScannerUI::update_sweep_pair_display() noexcept {
     if (w0 >= MAX_SWEEP_WINDOWS) return;
     if (!sweep_[w0].enabled && (w1 >= MAX_SWEEP_WINDOWS || !sweep_[w1].enabled)) return;
 
+    // SMOOTHING LINE: push the chart-side radius BEFORE the data push below,
+    // once per pair display (change-detected inside; invalidates band shadows
+    // only on a real change, so the common no-op is one byte compare).
+    // Env OFF → 0 → the white line falls back to the raw vertex connector —
+    // exactly what the detector reads in that state (no render lie).
+    drone_display_.set_smooth_radius(
+        g_workspace_cfg.spectrum_envelope_enabled
+            ? g_workspace_cfg.spectrum_smooth_radius
+            : uint8_t{0});
+
     if (w1 < MAX_SWEEP_WINDOWS && sweep_[w0].enabled && sweep_[w1].enabled) {
         // Dual mode: upper = w0, lower = w1
         if (sweep_[w0].f_min != last_sweep_range_start_ || sweep_[w0].f_max != last_sweep_range_end_) {
@@ -2237,6 +2247,20 @@ void DroneScannerUI::evaluate_gate_verdicts(
 
 void DroneScannerUI::push_gate_verdicts() noexcept {
     if (current_pair_ >= MAX_SWEEP_WINDOWS) return;
+
+    // FIX S-1: with the shape chain off (SpDet unchecked) no gate ever runs —
+    // evaluate_gate_verdicts() early-returns on exactly this flag — so pushing
+    // the limits anyway would draw the Step-3 floor line (and, via
+    // margin_gate != 0, the whole gate overlay) for gates that never exist.
+    // Clear BOTH halves instead: both setters are change-detected, so pushing
+    // an already-empty state costs two field compares and no repaint, and
+    // render_gate_overlay()'s own early-out (0 verdicts && margin_gate == 0)
+    // then skips the shelf line too.
+    if (!g_workspace_cfg.spectrum_detection_enabled) {
+        drone_display_.set_gate_overlay(GateOverlay{});
+        drone_display_.set_gate_verdicts(nullptr, 0);
+        return;
+    }
 
     // Shared display budget (MAX_GATE_VERDICTS) split across the two bands
     // of the displayed pair; a single enabled window feeds the display with

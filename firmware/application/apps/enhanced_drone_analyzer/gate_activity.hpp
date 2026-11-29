@@ -202,10 +202,16 @@ constexpr size_t GATE_VERDICTS_PER_WINDOW = 4;
  *        GATE_VERDICTS_PER_WINDOW chain runs per slice.
  * @note  Divergence (5): `spectrum` is the RAW slice, while the detector
  *        smooths it first when ScanConfig::spectrum_envelope_enabled is ON.
- *        The width walk can therefore differ by a bin on a jagged slope —
- *        the same class of divergence as (1)-(4) below, accepted deliberately
- *        (mirroring the smoothing would need a second 256 B scratch buffer,
- *        which is exactly what the RAM audit removed).
+ *        The width walk can therefore differ on a jagged slope — by ONE bin
+ *        at the default envelope radius, and by UP TO
+ *        ScanConfig::spectrum_smooth_radius bins (<= 4) when the "Smt:" knob
+ *        in Settings widens the window to 2r+1 taps — the same class of
+ *        divergence as (1)-(4) below, accepted deliberately (mirroring the
+ *        smoothing would need a second 256 B scratch buffer, which is exactly
+ *        what the RAM audit removed). FOLLOW-UP if the widened knob ever shows
+ *        in the field: a transient (2r+1)-bin local window on the stack
+ *        inside evaluate_candidate_gates (~200 B, zero persistent SRAM) would
+ *        re-sync the mirror without resurrecting the removed buffers.
  */
 [[nodiscard]] bool evaluate_candidate_gates(
     const uint8_t* spectrum,

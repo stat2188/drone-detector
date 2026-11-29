@@ -1231,6 +1231,31 @@ constexpr uint8_t DEFAULT_SPECTRUM_MIN_WIDTH = 40;
  */
 constexpr uint8_t DEFAULT_SPECTRUM_MAX_WIDTH = 110;
 
+// ============================================================================
+// Spatial smoothing radius (envelope width) — detector + sweep-chart line
+// ============================================================================
+
+/**
+ * @brief Default smoothing radius: 1 → 3-tap window = byte-identical legacy
+ *        behaviour (compute_envelope_max3 spelling of compute_envelope_max_n).
+ * @note Flash: 0 (constexpr). SRAM: 0. One field in ScanConfig/SettingsStruct.
+ */
+constexpr uint8_t DEFAULT_SPECTRUM_SMOOTH_RADIUS = 1;
+
+/** @brief Minimum selectable radius (3-tap window = ±1 bin). */
+constexpr uint8_t SPECTRUM_SMOOTH_RADIUS_MIN = 1;
+
+/**
+ * @brief Maximum selectable radius (9-tap window = ±4 bins = ±312 kHz).
+ * @note Hard cap: each step above 1 inflates the measured crest width by
+ *       <= 2*r bins and fills notches < 2r+1 bins wide (see the NOTCH-ONLY
+ *       invariant in spectrum_envelope.hpp) — the range stays inside the
+ *       documented-safe envelope, and the display-side white line renders
+ *       the SAME radius in chart COLUMNS (Divergence (6), documented at
+ *       DroneDisplay::set_smooth_radius).
+ */
+constexpr uint8_t SPECTRUM_SMOOTH_RADIUS_MAX = 4;
+
 /**
  * @brief Default minimum peak sharpness ratio (50-250)
  * @note sharpness = (peak_margin * 100) / avg_margin
