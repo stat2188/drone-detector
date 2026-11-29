@@ -357,48 +357,46 @@ constexpr uint8_t VALLEY_PROBE_BINS = 6;
     return true;
 }
 
-/** @brief Apply the display-side gate floor to a sweep composite.
- *  Subtracts half the Step-3 margin gate from every column, so bars the gates
- *  would not even consider fall away visually (the detector's entry gate and
- *  the display's own noise-floor subtraction are independent; this is the
- *  bridge between them).
- *
- *  @param composite In/out 240-byte composite pixel buffer (true-position mapped).
- *  @param size      Composite size (must be <= COMPOSITE_SIZE).
- *  @param overlay   Gate limits — only margin_gate is consumed here.
- *  @note Stack: ~8 bytes. Flash: ~90 bytes. No heap, no FP.
- *  @note NO bin-index blanking: `composite` is a PIXEL axis (column i sits at
- *        f_min + i·range/240), not an FFT-bin axis. The mapper never writes
- *        DC or edge-rolloff bins into any column, so erasing "bins 120-135"
- *        here would blank six real columns at the LOW end of the window
- *        (columns 0-5 are the window's first detection bins — f_min lands on
- *        bin 6 by construction) plus sixteen unrelated columns in the middle,
- *        while leaving the actual notch untouched. Blank nothing; subtract.
- *  @note NOT CALLED from anywhere yet.
- *  @warning The subtraction is NOT invertible — never pass a max-hold
- *           accumulator (SweepWindow::composite): the bars would be
- *           lowered for the rest of the pass and the next max-hold would
- *           re-raise them, oscillating. Apply to a render-time copy, or
- *           drop this helper in favour of subtracting at draw time.
- */
-void prepare_sweep_for_gates(
-    uint8_t* composite,
-    size_t size,
-    const GateOverlay& overlay
-) noexcept {
-    if (composite == nullptr || size == 0 || size > COMPOSITE_SIZE) return;
+uint8_t compute_slice_shelf(const uint8_t* spectrum) noexcept {
+    if (spectrum == nullptr) return 0;
 
-    const uint8_t floor_sub = (overlay.margin_gate > 0)
-        ? static_cast<uint8_t>(overlay.margin_gate / 2u)
-        : 0;
-    if (floor_sub == 0) return;
+    // Same two usable sidebands the detector's p25 is taken over: the DC gap
+    // (FFT_DC_SPIKE_START..FFT_DC_SPIKE_END) is ADC offset, not signal, and
+    // the edge rolloff bins are the capture filter — including either would
+    // drag the shelf in a direction that has nothing to do with the band.
+    constexpr size_t lo_l = FFT_EDGE_SKIP_NARROW;                 // 6
+    constexpr size_t hi_l = FFT_DC_SPIKE_START;                   // 120
+    constexpr size_t lo_r = FFT_DC_SPIKE_END;                     // 136
+    constexpr size_t hi_r = FFT_BIN_COUNT - FFT_EDGE_SKIP_NARROW; // 250
+    constexpr size_t n = (hi_l - lo_l) + (hi_r - lo_r);           // 228
+    constexpr size_t k = n / 4;                                   // 57 → p25
 
-    for (size_t i = 0; i < size; ++i) {
-        const uint8_t val = composite[i];
-        composite[i] = (val > floor_sub)
-            ? static_cast<uint8_t>(val - floor_sub)
-            : static_cast<uint8_t>(0);
+    // VALUE-DOMAIN SELECTION (bins are uint8_t): find the smallest v with
+    // count(>v) <= n - (k + 1) ⇔ v IS the 0-indexed k-th smallest value.
+    // Monotone predicate ⇒ plain binary search over [0, 255], exact result,
+    // zero bytes of scratch — unlike quickselect, which needs a mutable copy
+    // (and therefore a buffer; the removed overlay's 256 B scratch was the
+    // last one this translation unit would have needed).
+    constexpr size_t gt_budget = n - (k + 1);  // 170
+    uint8_t lo = 0;
+    uint8_t hi = 255;
+    while (lo < hi) {
+        const uint8_t mid = static_cast<uint8_t>(
+            (static_cast<uint16_t>(lo) + static_cast<uint16_t>(hi)) / 2u);
+        size_t gt = 0;
+        for (size_t i = lo_l; i < hi_l; ++i) {
+            if (spectrum[i] > mid) ++gt;
+        }
+        for (size_t i = lo_r; i < hi_r; ++i) {
+            if (spectrum[i] > mid) ++gt;
+        }
+        if (gt <= gt_budget) {
+            hi = mid;
+        } else {
+            lo = static_cast<uint8_t>(mid + 1u);  // mid < hi ⇒ mid+1 <= 255
+        }
     }
+    return lo;
 }
 
 /** @brief Render gate-activity verdicts as a compact overlay on the spectrum.
@@ -425,8 +423,13 @@ void prepare_sweep_for_gates(
  *           px = (freq − f_min) * COMPOSITE_SIZE / range
  *        Rescaling by w instead would drift a marker away from its bar on
  *        any chart whose drawable width ≠ 240.
- *  @note NOT CALLED from anywhere yet — DroneDisplay::render_gate_overlay()
- *        is the intended entry point and paint() has no call site for it.
+ *  @note Called by DroneDisplay::render_gate_overlay() from both band render
+ *        paths, AFTER the bars are drawn (markers on top of the trace) and
+ *        using the chart's own geometry, so a marker column and a bar column
+ *        are the same pixel column.
+ *  @note Repaints the COMPLETE marker set on every call: the incremental band
+ *        path may have re-cleared columns that carry markers, and this call —
+ *        which runs at the end of every band render — restores them.
  */
 void render_gate_activity(
     Painter& painter,
@@ -438,14 +441,12 @@ void render_gate_activity(
     uint16_t h,
     FreqHz f_min,
     FreqHz f_max,
-    uint8_t noise_floor
+    uint8_t noise_floor,
+    uint8_t margin_gate
 ) noexcept {
-    if (verdicts == nullptr || count == 0 || w == 0 || h == 0) return;
-    if (f_max <= f_min) return;
+    if (count != 0 && verdicts == nullptr) return;
+    if (w == 0 || h == 0) return;
 
-    const FreqHz range = f_max - f_min;
-    // Same drawable-column rule as render_composite_*: the composite is
-    // truncated to the chart, and a column beyond it has no bar to sit on.
     const uint16_t bar_count = (static_cast<uint16_t>(COMPOSITE_SIZE) < w)
         ? static_cast<uint16_t>(COMPOSITE_SIZE)
         : w;
@@ -454,6 +455,29 @@ void render_gate_activity(
     // Noise-floor reference line: the bars are drawn shelf-subtracted, so the
     // shelf itself IS the chart's bottom row.
     painter.draw_hline({x0, floor_y}, bar_count, Color::darker_grey());
+
+    // Step-3 entry-gate line: the altitude a peak must clear BEFORE any other
+    // shape gate is even consulted (evaluate_candidate_gates Step 3). Dashed
+    // 2-on/2-off so it stays readable over the bar trace, and clamped to the
+    // chart: a margin larger than the chart height pins to the top row.
+    if (margin_gate > 0) {
+        const uint16_t gate_h = static_cast<uint16_t>(
+            (static_cast<uint32_t>(margin_gate) * static_cast<uint32_t>(h)) >> 8);
+        const uint16_t gate_y = (gate_h < h)
+            ? static_cast<uint16_t>(y0 + h - ((gate_h > 0) ? gate_h : 1))
+            : y0;
+        for (uint16_t x = x0; static_cast<uint16_t>(x - x0) < bar_count;
+             x = static_cast<uint16_t>(x + 4)) {
+            const uint16_t remain = static_cast<uint16_t>(bar_count - (x - x0));
+            painter.draw_hline({x, gate_y}, (remain < 2) ? remain : 2,
+                               Color::RGB(COLOR_GATE_FLOOR));
+        }
+    }
+
+    if (verdicts == nullptr || count == 0) return;
+    if (f_max <= f_min) return;
+
+    const FreqHz range = f_max - f_min;
 
     for (size_t i = 0; i < count && i < MAX_GATE_VERDICTS; ++i) {
         const GateVerdict& v = verdicts[i];

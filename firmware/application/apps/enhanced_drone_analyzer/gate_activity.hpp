@@ -87,6 +87,16 @@ struct GateVerdict {
     [[nodiscard]] bool step_passed(ShapeGateBit bit) const noexcept {
         return (gates_passed_mask & static_cast<uint16_t>(bit)) != 0;
     }
+    /** @brief Value equality — consumed by DroneDisplay::set_gate_verdicts()
+     *  change detection (an identical re-push must NOT force a repaint).
+     *  Compares every field incl. `pad`, which is zero-initialised by every
+     *  producer, so padding bytes are stable.
+     */
+    [[nodiscard]] bool operator==(const GateVerdict& o) const noexcept {
+        return bin == o.bin && power == o.power && margin == o.margin
+            && width == o.width && gates_passed_mask == o.gates_passed_mask
+            && reject_reason == o.reject_reason && pad == o.pad && freq == o.freq;
+    }
 };
 
 /** @brief Gate overlay limits for spectrum visualization (Flash-resident).
@@ -125,10 +135,19 @@ struct GateOverlay {
 };
 
 /** @brief Maximum concurrent gate verdicts we can visualize (top-K CFAR peaks).
- *  8 verdicts × 16 B = 128 B SRAM. Fits comfortably in the 512 B stack budget
- *  when passed by reference; stored as a DroneDisplay member (BSS).
+ *  8 verdicts × 16 B = 128 B SRAM. Stored as a DroneDisplay member (128 B of
+ *  the heap-allocated scanner view) and passed by reference to the renderer
+ *  (128 B of stack at most) — never a heap allocation.
  */
 constexpr size_t MAX_GATE_VERDICTS = 8;
+
+/** @brief Gate verdicts each sweep window keeps for its pass (top-K by margin).
+ *  4 × 16 B = 64 B + a counter per window. At pass end the pair's two windows
+ *  are copied into MAX_GATE_VERDICTS (4+4 = 8 in dual mode, at most the 4 the
+ *  single enabled window kept otherwise — a window can never store more than
+ *  GATE_VERDICTS_PER_WINDOW), so the display array is never overflowed.
+ */
+constexpr size_t GATE_VERDICTS_PER_WINDOW = 4;
 
 /** @brief Convert a ShapeGateBit to a single-character label for on-screen display.
  *  @return Pointer to Flash-resident NUL-terminated string (1 char + NUL).
@@ -175,10 +194,18 @@ constexpr size_t MAX_GATE_VERDICTS = 8;
  * @note  Full semantics, cost budget and the list of deliberate divergences
  *        from scanner.cpp::apply_shape_filters() live with the definition in
  *        gate_activity.cpp — one doc, one author.
- * @note  NOT CALLED from anywhere yet: DroneScannerUI is the intended
- *        producer (it owns the frame and its f_center), DroneDisplay the
- *        consumer. Both ends exist (set_gate_verdicts / render_gate_overlay)
- *        but no call site wires them together.
+ * @note  Wired: DroneScannerUI::evaluate_gate_verdicts() is the producer (it
+ *        owns the frame and its slice center), DroneDisplay the consumer.
+ *        The producer runs on exactly the frames process_spectrum_sweep() was
+ *        charged for, so the overlay can never claim a look the detector did
+ *        not take. Ranking top-K BEFORE this call bounds its cost to
+ *        GATE_VERDICTS_PER_WINDOW chain runs per slice.
+ * @note  Divergence (5): `spectrum` is the RAW slice, while the detector
+ *        smooths it first when ScanConfig::spectrum_envelope_enabled is ON.
+ *        The width walk can therefore differ by a bin on a jagged slope —
+ *        the same class of divergence as (1)-(4) below, accepted deliberately
+ *        (mirroring the smoothing would need a second 256 B scratch buffer,
+ *        which is exactly what the RAM audit removed).
  */
 [[nodiscard]] bool evaluate_candidate_gates(
     const uint8_t* spectrum,
@@ -190,18 +217,22 @@ constexpr size_t MAX_GATE_VERDICTS = 8;
 ) noexcept;
 
 /**
- * @brief Apply the display-side gate floor to a sweep composite.
- * @param composite In/out 240-byte composite pixel buffer (true-position mapped).
- * @param size      Composite size (must be <= COMPOSITE_SIZE).
- * @param overlay   Gate limits — only margin_gate is consumed here.
- * @note Stack: ~8 bytes. Flash: ~90 bytes. No heap, no FP.
- * @note NOT CALLED from anywhere yet.
+ * @brief Frame shelf: the 25th percentile of the usable bins of ONE slice.
+ * @param spectrum 256-bin raw FFT power of ONE slice (read-only, not copied).
+ * @return p25 over [FFT_EDGE_SKIP_NARROW..FFT_DC_SPIKE_START) ∪
+ *         [FFT_DC_SPIKE_END..FFT_BIN_COUNT-FFT_EDGE_SKIP_NARROW), the same
+ *         region the detector's own shelf is taken from.
+ * @note Exact order statistic WITHOUT a scratch copy: the values are bytes,
+ *       so a binary search over the 0..255 value domain (≤8 iterations ×
+ *       228 reads ≈ 1.8 K compares) returns the same answer a quickselect
+ *       over a copied buffer would — at zero SRAM cost, which is the whole
+ *       point: the removed overlay's 256 B scratch must not come back in a
+ *       different guise.
+ * @note The caller applies ScanConfig::sweep_shelf_offset (the detector
+ *       applies the same offset to its own per-frame shelf).
+ * @note Stack: 0 bytes. Flash: ~80 bytes. No heap, no FP, no locks.
  */
-void prepare_sweep_for_gates(
-    uint8_t* composite,
-    size_t size,
-    const GateOverlay& overlay
-) noexcept;
+[[nodiscard]] uint8_t compute_slice_shelf(const uint8_t* spectrum) noexcept;
 
 /**
  * @brief Render gate-activity verdicts as a compact overlay on the spectrum.
@@ -217,9 +248,23 @@ void prepare_sweep_for_gates(
  * @param f_min,f_max Linear frequency bounds of the chart.
  * @param noise_floor Current shelf — markers are shifted by it exactly as the
  *                  bars are, so they share one vertical scale.
- * @note Stack: ~32 bytes. Flash: ~350 bytes. No heap, no FP.
- * @note NOT CALLED from anywhere yet — DroneDisplay::render_gate_overlay() is
- *        the intended entry point, and paint() has no call site for it.
+ * @param margin_gate Step-3 entry gate in units above the shelf (0 = off).
+ *                  Drawn as a dashed line on the bars' own scale, i.e. at
+ *                  height (margin_gate·h)>>8 above `noise_floor` — the exact
+ *                  altitude a peak must reach before Step 3 can accept it.
+ *                  Documented divergence: `noise_floor` is the display's
+ *                  15th-percentile floor while the detector's frame shelf is
+ *                  its p25 — same user offset, ±25th-vs-15th percentile.
+ * @note Stack: ~32 bytes. Flash: ~400 bytes. No heap, no FP.
+ * @note Called through DroneDisplay::render_gate_overlay(), which
+ *       render_composite_full_band() / render_composite_partial_band() invoke
+ *       after the bars — the chart geometry (chart_start_x/y, chart_w/h,
+ *       band freq range, band shelf) comes straight from the renderer, so the
+ *       markers share the bars' column mapping and vertical scale exactly.
+ *       Every invocation repaints the whole marker set, so a column redrawn by
+ *       the incremental path gets its marker restored in the same call.
+ * @note `count` may be 0 (limits-only call): the two reference lines are
+ *       still drawn, only the marker loop is skipped.
  */
 void render_gate_activity(
     Painter& painter,
@@ -231,7 +276,8 @@ void render_gate_activity(
     uint16_t h,
     FreqHz f_min,
     FreqHz f_max,
-    uint8_t noise_floor
+    uint8_t noise_floor,
+    uint8_t margin_gate
 ) noexcept;
 
 } // namespace drone_analyzer

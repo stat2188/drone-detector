@@ -555,21 +555,28 @@ constexpr uint32_t AUDIO_ALERT_SHORT_GAP_MS = 40;
 constexpr uint32_t AUDIO_ALERT_LONG_GAP_MS = 50;
 
 // ============================================================================
-// Memory Constants
+// Memory Constants — DOCUMENTATION ONLY (nothing in the tree reads them)
 // ============================================================================
+// HISTORICAL ESTIMATES: these numbers predate the sweep-mode rework and are
+// NOT enforced anywhere — a build can grow far past them and stay green.
+// The enforced RAM guards in this app are the static_asserts in
+// drone_scanner_ui.hpp (SWEEP_ARRAY_BUDGET_BYTES and the sizeof(SweepWindow)
+// budget), plus the runtime chHeapStatus() check before nav_.push<
+// DroneSettingsView>() in drone_scanner_ui.cpp.
 
 /**
- * @brief Memory breakdown (simplified):
- * - Database entries: 96 × 12 = 1,152 bytes
- * - Tracked drones: 16 × 125 = 2,000 bytes (includes Mahalanobis stats)
- * - Display drones: 16 × 39 = 624 bytes
- * - Spectrum buffer: 256 bytes
- * - Signal timeline: 62 bytes
- * - RSSI detector: ~108 bytes (includes RSSIStatistics struct)
- * - Scanner thread stack: 2,048 bytes (BSS)
- * - Mini waterfalls: 5 × 450 = 2,250 bytes (reduced from 3,150)
- * - Other structures: ~200 bytes
- * - Total static RAM: ~8,550 bytes
+ * @brief Static RAM the app originally budgeted (bytes) — see note above.
+ * @note Two errors this comment used to carry, for the record:
+ *       1. it counted `sweep_[4]` as .bss — DroneScannerUI is HEAP allocated
+ *          (view_factory `new T`), so those bytes come out of the same arena
+ *          as every other view (.bss and heap share one arena: the linker
+ *          script sets __heap_base__ = _end, so each .bss byte shrinks the
+ *          heap 1:1 — that coupling is what made the envelope overlay's
+ *          2,176 B fatal for the Settings push);
+ *       2. it omitted the display-side per-column buffers entirely.
+ * @note RAM removed by the audit (must not come back — CI enforces the
+ *       symbols): s_env_scratch[256] + 4x240 B envelope persist/render
+ *       buffers = 2,176 B.
  */
 constexpr size_t STATIC_RAM_BUDGET_BYTES = 8550;
 
@@ -580,8 +587,8 @@ constexpr size_t STATIC_RAM_BUDGET_BYTES = 8550;
 constexpr size_t STACK_BUDGET_BYTES = 4096;
 
 /**
- * @brief Total memory budget (bytes)
- * @note Sum of static RAM and stack budgets
+ * @brief Total memory budget (bytes) = STATIC_RAM_BUDGET_BYTES + STACK_BUDGET_BYTES
+ * @note Documentation only — see STATIC_RAM_BUDGET_BYTES.
  */
 constexpr size_t TOTAL_MEMORY_BUDGET_BYTES = 12646;
 
@@ -684,17 +691,16 @@ constexpr uint32_t COLOR_TEXT = 0xFFFFFFFF;
 constexpr uint32_t COLOR_DET_WINDOW = 0xFFFF0000;
 
 /**
- * @brief Scanner-view envelope overlay line (sweep spectrum, over the bars)
- * @note MAGENTA on purpose: it is the only hue not already claimed by the
- *       sweep chart (green/yellow/orange/red = threat bands, white = bar-top
- *       connector + scan head, grey = unknown, red = det-window brackets),
- *       and cyan is deliberately left free — the settings preview already
- *       uses cyan for the Rat threshold line, so a future ratio overlay on
- *       the sweep chart must not collide with this one.
- * @note Drawn as a 1-px polyline over the bars, one dot + one connector per
- *       column, mirroring draw_bar_with_envelope()'s cross-column rule.
+ * @brief Step-3 entry-gate floor line (sweep spectrum, over the bars)
+ * @note MAGENTA — the hue that used to belong to the removed scanner-view
+ *       envelope line (that overlay was informationally empty: a max-hold of
+ *       the same signal the bars are max-held from). It now marks the one
+ *       number a user needs to read a red gate marker against: the margin
+ *       floor Step 3 applies before any other shape gate is consulted.
+ * @note Drawn dashed (2 px on / 2 px off) at (margin_gate * chart_h) >> 8
+ *       above the chart floor by render_gate_activity().
  */
-constexpr uint32_t COLOR_SCANNER_ENVELOPE = 0xFFFF00FF;
+constexpr uint32_t COLOR_GATE_FLOOR = 0xFFFF00FF;
 
 // ============================================================================
 // FFT Bin Layout Constants (HackRF baseband: 256-bin FFT)

@@ -17,7 +17,10 @@
 #include "audio_alerts.hpp"
 #include "audio.hpp"
 #include "constants.hpp"
-#include "spectrum_envelope.hpp"
+// NOTE (RAM audit): spectrum_envelope.hpp is no longer included here — its
+// compute_envelope_frame() fed the removed magenta envelope line. Both of its
+// exports are still used by scanner.cpp (detector smoothing), just not by this
+// translation unit anymore.
 #include "sweep_sensitivity.hpp"
 #include "string_format.hpp"
 #include "baseband_api.hpp"
@@ -53,19 +56,13 @@ SettingsStruct g_workspace_settings;
 // If a future feature must access config from another thread, protect ALL
 // readers AND writers with one consistent lock scheme — never partial locking.
 
-// ============================================================================
-// SCANNER-VIEW OVERLAY scratch (spectrum_envelope.hpp 3-tap envelope).
-// ============================================================================
-// Per-frame 256-bin envelope image of the CURRENT slice, produced with the
-// very same helper + sweep constants the detector uses (compute_envelope_frame
-// with FFT_EDGE_SKIP_NARROW / FFT_DC_SPIKE_START / FFT_DC_SPIKE_END), then
-// fed to SweepProcessor::process_frame() so the overlay shares the bars'
-// mapping bit-for-bit.
-// File-scope static (like drone_display.cpp's s_dd): single UI-thread
-// producer, no reentrancy — process_bins() is only ever called from
-// on_sweep_spectrum() on the UI thread, one slice at a time.
-// SRAM: 256 B BSS (vs 1024 B if it were duplicated per SweepWindow).
-static uint8_t s_env_scratch[256];
+// NOTE (RAM audit): the former file-scope s_env_scratch[256] (3-tap envelope
+// image feeding the magenta scanner-view line) is GONE. That line was a
+// max-hold of the SAME signal the bars are max-held from, so env[i] >= bar[i]
+// with equality everywhere the pass peak is its own 3-tap max — it rendered
+// as one or two stray pink pixels and cost 256 B BSS + a second full mapper
+// pass per slice. Gate activity is drawn instead (evaluate_gate_verdicts →
+// DroneDisplay::render_gate_overlay), which needs no scratch at all.
 
 // ============================================================================
 // Handler registration — placement-new to allow manual lifetime control.
@@ -741,6 +738,23 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
     button_settings_.on_select = [this](ui::Button&) {
         if (initialization_failed_ || scanner_ptr_ == nullptr) {
             show_error(ErrorCode::HARDWARE_NOT_INITIALIZED, ERROR_DURATION_MS);
+            return;
+        }
+        // HEAP HEADROOM GUARD — OOM regression protection (RAM audit).
+        // DroneSettingsView is allocated as ONE contiguous block by
+        // operator new → chDbgPanic("Out of Memory")
+        // (firmware/common/chibios_cpp.cpp), and the arena starts at _end
+        // (LPC43xx_M4.ld: __heap_base__ = _end), so EVERY new .bss byte
+        // shrinks it 1:1 — this push is the first allocation big enough to
+        // expose that. NECESSARY condition only: total free < sizeof(view)
+        // ⇒ the push is guaranteed to panic, so refuse it with an
+        // allocation-free on-screen alert instead. A pass is not a promise
+        // (fragmentation / constructor transients can still fail) — it only
+        // converts the certain crash into a message.
+        size_t heap_free = 0;
+        (void)chHeapStatus(nullptr, &heap_free);
+        if (heap_free < sizeof(DroneSettingsView)) {
+            show_alert("Not enough memory for Settings", ERROR_DURATION_MS);
             return;
         }
         // CRITICAL: Unregister message handlers BEFORE pushing sub-view.
@@ -1658,6 +1672,12 @@ void DroneScannerUI::exit_sweep_mode(bool suppress_auto_restart) noexcept {
     // and the non-sweep view does not show leftover markers.
     drone_display_.reset_composite_persistence();
     drone_display_.set_scan_head(-1, -1);
+    // Gate markers are a sweep-chart feature — drop them with the rest of the
+    // sweep display state so DB mode cannot render markers against the
+    // non-composite spectrum. set_gate_verdicts(nullptr, 0) only repaints when
+    // something was actually stored (change detection), so this is a counter
+    // test on the common path.
+    drone_display_.set_gate_verdicts(nullptr, 0);
     // NOTE: Do NOT call set_active_sweep_windows(0) here.
     // The sweep waterfall mask must persist so paint() continues rendering
     // the static sweep WF snapshot in DB scan mode. The sweep WF freezes
@@ -1794,6 +1814,10 @@ void DroneScannerUI::on_sweep_spectrum(const ChannelSpectrum& spectrum, bool dis
             if (win.spend_detector_look(active_sweep_idx_, fft_freq)) {
                 scanner_ptr_->process_spectrum_sweep(
                     active_sweep_idx_, spectrum, fft_freq, win.f_min, win.f_max);
+                // GATE ACTIVITY: evaluated on EXACTLY the frames the detector
+                // was charged for (same budget, same fft_freq, same slice), so
+                // the overlay can never claim a look the detector did not take.
+                evaluate_gate_verdicts(win, spectrum.db.data(), fft_freq);
             }
 
             // AGC for sweep mode — PASS-BOUNDARY ONLY (frozen mid-pass).
@@ -1908,6 +1932,12 @@ void DroneScannerUI::on_sweep_spectrum(const ChannelSpectrum& spectrum, bool dis
         // NOTE: Waterfall rows already pushed per-window above — no push here.
         update_sweep_pair_display();
 
+        // GATE VERDICTS: hand this pass's accumulated markers to the display
+        // BEFORE reset() clears them. Pushed once per pass (not per frame) so
+        // set_gate_verdicts() raises at most one DIRTY_SPEC band repaint per
+        // pass, and every marker on screen is exactly the pass's own verdict.
+        push_gate_verdicts();
+
         // Reset windows in this pair for next scan pass.
         // NOTE: Do NOT call reset_composite_persistence() here — the EMA
         // persistence buffer must survive across passes so the noise floor
@@ -1989,16 +2019,6 @@ void DroneScannerUI::update_sweep_pair_display() noexcept {
     if (w0 >= MAX_SWEEP_WINDOWS) return;
     if (!sweep_[w0].enabled && (w1 >= MAX_SWEEP_WINDOWS || !sweep_[w1].enabled)) return;
 
-    // SCANNER-VIEW OVERLAY enable: the line shows the 3-tap envelope ONLY
-    // while the scanner itself smooths (ScanConfig::spectrum_envelope_enabled
-    // — the exact flag compute_envelope_frame is gated on inside
-    // process_spectrum_sweep). With smoothing OFF the detector reads raw
-    // bins, so drawing a smoothed line would misrepresent the detector.
-    // g_workspace_cfg is the UI-thread config mirror that
-    // DroneSettingsView::commit_to_scanner() pushes into the scanner — the
-    // same source this function already reads the sweep ranges from.
-    const bool env_overlay_enabled = g_workspace_cfg.spectrum_envelope_enabled;
-
     if (w1 < MAX_SWEEP_WINDOWS && sweep_[w0].enabled && sweep_[w1].enabled) {
         // Dual mode: upper = w0, lower = w1
         if (sweep_[w0].f_min != last_sweep_range_start_ || sweep_[w0].f_max != last_sweep_range_end_) {
@@ -2007,8 +2027,6 @@ void DroneScannerUI::update_sweep_pair_display() noexcept {
             last_sweep_range_end_ = sweep_[w0].f_max;
         }
         drone_display_.set_composite_data(sweep_[w0].composite, COMPOSITE_SIZE);
-        drone_display_.set_composite_env(
-            env_overlay_enabled ? sweep_[w0].composite_env : nullptr, COMPOSITE_SIZE);
         if (!last_dual_sweep_mode_) {
             drone_display_.set_dual_sweep_mode(true);
             last_dual_sweep_mode_ = true;
@@ -2019,8 +2037,6 @@ void DroneScannerUI::update_sweep_pair_display() noexcept {
             last_sweep2_range_end_ = sweep_[w1].f_max;
         }
         drone_display_.set_sweep2_data(sweep_[w1].composite, COMPOSITE_SIZE);
-        drone_display_.set_sweep2_env(
-            env_overlay_enabled ? sweep_[w1].composite_env : nullptr, COMPOSITE_SIZE);
         // Detection-window brackets: band 0 shows w0, band 1 shows w1.
         drone_display_.set_detection_windows(
             0, g_workspace_cfg.sweep_det_win_start_mhz[w0], g_workspace_cfg.sweep_det_win_end_mhz[w0]);
@@ -2034,8 +2050,6 @@ void DroneScannerUI::update_sweep_pair_display() noexcept {
             last_sweep_range_end_ = sweep_[w0].f_max;
         }
         drone_display_.set_composite_data(sweep_[w0].composite, COMPOSITE_SIZE);
-        drone_display_.set_composite_env(
-            env_overlay_enabled ? sweep_[w0].composite_env : nullptr, COMPOSITE_SIZE);
         // Single mode: only band 0 is rendered → brackets from w0 there.
         drone_display_.set_detection_windows(
             0, g_workspace_cfg.sweep_det_win_start_mhz[w0], g_workspace_cfg.sweep_det_win_end_mhz[w0]);
@@ -2051,8 +2065,6 @@ void DroneScannerUI::update_sweep_pair_display() noexcept {
             last_sweep_range_end_ = sweep_[w1].f_max;
         }
         drone_display_.set_composite_data(sweep_[w1].composite, COMPOSITE_SIZE);
-        drone_display_.set_composite_env(
-            env_overlay_enabled ? sweep_[w1].composite_env : nullptr, COMPOSITE_SIZE);
         // Only w1 enabled (shown alone on band 0) → brackets from w1 there.
         drone_display_.set_detection_windows(
             0, g_workspace_cfg.sweep_det_win_start_mhz[w1], g_workspace_cfg.sweep_det_win_end_mhz[w1]);
@@ -2073,6 +2085,196 @@ void DroneScannerUI::update_sweep_pair_display() noexcept {
         ? static_cast<int16_t>(sweep_[w1].pixel_index)
         : static_cast<int16_t>(-1);
     drone_display_.set_scan_head(head_w0, head_w1);
+}
+
+// ============================================================================
+// GATE ACTIVITY (real shape-chain verdicts on the sweep chart)
+// ============================================================================
+// Replaces the removed magenta envelope line. The line was a max-hold of the
+// very signal the bars are max-held from (env[i] >= bar[i] with equality at
+// every pass peak), so it carried no information: it painted as one stray
+// pink pixel and cost 2,176 B of RAM plus a second mapper pass per slice.
+//
+// This pipeline carries actual payload: for each slice the detector is
+// charged for, up to GATE_VERDICTS_PER_WINDOW local maxima above the frame
+// shelf are pushed through the SAME in-frame chain the detector runs
+// (gate_activity.cpp mirrors scanner.cpp Steps 3-11), and the verdict —
+// which step accepted/rejected, the metrics, the absolute RF — is kept for
+// the pass and drawn by DroneDisplay::render_gate_overlay().
+//
+// Stack: ~60 B (candidate ranks + one GateVerdict). No heap, no FP, no locks
+// beyond the one-shot MutexTryLock inside shape_gate_margin_try().
+// ============================================================================
+GateOverlay DroneScannerUI::build_gate_overlay() const noexcept {
+    GateOverlay limits{};
+    if (scanner_ptr_ == nullptr) return limits;
+    // Step-3 entry gate: the detector's EFFECTIVE margin, not the raw config
+    // value — at high sensitivity the detector scales its gate, and the raw
+    // value would make this mirror LOOSER than the detector (false green).
+    // shape_gate_margin_try() returns 0 on mutex contention → fall back to
+    // the raw user value (documented fallback in gate_activity.hpp).
+    // SENS-adaptive easing of the OTHER limits is deliberately NOT applied
+    // (documented divergence on evaluate_candidate_gates).
+    uint8_t margin_gate = scanner_ptr_->shape_gate_margin_try();
+    if (margin_gate == 0) margin_gate = g_workspace_cfg.spectrum_margin;
+    limits.margin_gate     = margin_gate;
+    limits.minw_limit      = g_workspace_cfg.spectrum_min_width;
+    limits.maxw_limit      = g_workspace_cfg.spectrum_max_width;
+    limits.sharpness_limit = g_workspace_cfg.spectrum_peak_sharpness;
+    limits.ratio_limit     = g_workspace_cfg.spectrum_peak_ratio;
+    limits.valley_limit    = g_workspace_cfg.spectrum_valley_depth;
+    limits.flatness_limit  = g_workspace_cfg.spectrum_flatness;
+    limits.symmetry_limit  = g_workspace_cfg.spectrum_symmetry;
+    return limits;
+}
+
+void DroneScannerUI::evaluate_gate_verdicts(
+    SweepWindow& win,
+    const uint8_t* bins,
+    FreqHz slice_freq
+) noexcept {
+    // ZERO-OVERHEAD GATES: no bins, no scanner, no shape detection → no work.
+    // (spectrum_detection_enabled is the UI-thread config mirror; the detector
+    // chain it mirrors is skipped exactly when this flag is off.)
+    if (bins == nullptr || scanner_ptr_ == nullptr) return;
+    if (!g_workspace_cfg.spectrum_detection_enabled) return;
+    if (win.f_min >= win.f_max) return;
+    if (slice_freq == 0) return;
+
+    // ---- Gate limits (GateOverlay contract: 0 = that gate is off) ----
+    const GateOverlay limits = build_gate_overlay();
+
+    // ---- Frame shelf: the detector's p25 of the usable bins + user offset ----
+    uint8_t shelf = compute_slice_shelf(bins);
+    const int32_t biased = static_cast<int32_t>(shelf)
+        + static_cast<int32_t>(g_workspace_cfg.sweep_shelf_offset);
+    shelf = static_cast<uint8_t>((biased < 0) ? 0 : ((biased > 255) ? 255 : biased));
+
+    // ---- PHASE 1: rank usable-region local maxima above the shelf ----
+    // Two phases keep the chain cost bounded: the rank pass is comparisons
+    // only, and evaluate_candidate_gates() runs at most K times per slice.
+    // Sideband-local bounds, DC gap skipped, plateau anchored on its LEFT
+    // edge (v > left && v >= right) so a flat top yields one candidate.
+    constexpr size_t K = GATE_VERDICTS_PER_WINDOW;
+    constexpr size_t lo_l = FFT_EDGE_SKIP_NARROW;                 // 6
+    constexpr size_t hi_l = FFT_DC_SPIKE_START;                   // 120
+    constexpr size_t lo_r = FFT_DC_SPIKE_END;                     // 136
+    constexpr size_t hi_r = FFT_BIN_COUNT - FFT_EDGE_SKIP_NARROW; // 250
+
+    std::array<uint8_t, K> cand{};
+    std::array<uint8_t, K> cand_margin{};
+    size_t cand_count = 0;
+
+    auto rank_region = [&](size_t lo, size_t hi) {
+        for (size_t i = lo + 1; i + 1 < hi; ++i) {
+            const uint8_t v = bins[i];
+            if (v <= shelf) continue;
+            if (!(v > bins[i - 1] && v >= bins[i + 1])) continue;
+            const uint8_t m = static_cast<uint8_t>(v - shelf);
+            if (cand_count < K) {
+                cand[cand_count] = static_cast<uint8_t>(i);
+                cand_margin[cand_count] = m;
+                ++cand_count;
+                continue;
+            }
+            size_t weakest = 0;
+            for (size_t j = 1; j < K; ++j) {
+                if (cand_margin[j] < cand_margin[weakest]) weakest = j;
+            }
+            if (m > cand_margin[weakest]) {
+                cand[weakest] = static_cast<uint8_t>(i);
+                cand_margin[weakest] = m;
+            }
+        }
+    };
+    rank_region(lo_l, hi_l);
+    rank_region(lo_r, hi_r);
+
+    // ---- PHASE 2: run the mirrored chain and store top-K by column ----
+    const FreqHz range = win.f_max - win.f_min;
+    for (size_t j = 0; j < cand_count; ++j) {
+        GateVerdict v{};
+        (void)evaluate_candidate_gates(bins, cand[j], slice_freq, shelf, limits, v);
+        // Only verdicts placeable inside THIS window's chart are stored —
+        // render_gate_activity() re-filters by f_min/f_max, this just keeps
+        // the per-window budget for markers the chart can actually show.
+        if (v.freq <= win.f_min || v.freq >= win.f_max) continue;
+        // Column identity == the bars' own mapping (true-position px), so a
+        // peak re-observed by an overlapping slice lands on the SAME column
+        // and replaces instead of duplicating.
+        const uint16_t px = static_cast<uint16_t>(
+            ((v.freq - win.f_min) * static_cast<FreqHz>(COMPOSITE_SIZE)) / range);
+
+        size_t slot = K;  // K = "no slot yet"
+        for (size_t s = 0; s < static_cast<size_t>(win.gate_verdict_count); ++s) {
+            const FreqHz ef = win.gate_verdicts[s].freq;
+            const uint16_t epx = static_cast<uint16_t>(
+                ((ef - win.f_min) * static_cast<FreqHz>(COMPOSITE_SIZE)) / range);
+            if (epx == px) { slot = s; break; }  // same column → overwrite if stronger
+        }
+        if (slot == K) {
+            if (static_cast<size_t>(win.gate_verdict_count) < K) {
+                slot = win.gate_verdict_count;
+            } else {
+                size_t weakest = 0;
+                for (size_t s = 1; s < K; ++s) {
+                    if (win.gate_verdicts[s].margin < win.gate_verdicts[weakest].margin) {
+                        weakest = s;
+                    }
+                }
+                if (v.margin <= win.gate_verdicts[weakest].margin) continue;
+                slot = weakest;
+            }
+        } else if (v.margin <= win.gate_verdicts[slot].margin) {
+            continue;  // same column, weaker observation → keep the existing one
+        }
+        win.gate_verdicts[slot] = v;
+        if (slot >= static_cast<size_t>(win.gate_verdict_count)) {
+            win.gate_verdict_count = static_cast<uint8_t>(slot + 1);
+        }
+    }
+}
+
+void DroneScannerUI::push_gate_verdicts() noexcept {
+    if (current_pair_ >= MAX_SWEEP_WINDOWS) return;
+
+    // Shared display budget (MAX_GATE_VERDICTS) split across the two bands
+    // of the displayed pair; a single enabled window feeds the display with
+    // whatever it kept (its own GATE_VERDICTS_PER_WINDOW cap — i < avail
+    // below is what enforces this, not per_band). A pair can also hold
+    // exactly ONE enabled window (either slot) — in that case it alone feeds
+    // the display, so handle both slots.
+    const uint8_t w0 = current_pair_;
+    const uint8_t w1 = static_cast<uint8_t>(w0 + 1);
+    const bool w0_on = sweep_[w0].enabled;
+    const bool w1_on = (w1 < MAX_SWEEP_WINDOWS) && sweep_[w1].enabled;
+    const bool dual = w0_on && w1_on;
+    const uint8_t single = w0_on ? w0 : (w1_on ? w1 : MAX_SWEEP_WINDOWS);
+    const size_t per_band = dual ? (MAX_GATE_VERDICTS / 2) : MAX_GATE_VERDICTS;
+
+    // Gate limits go first: both this call and set_gate_verdicts() raise
+    // DIRTY_SPEC, and the flags are OR-ed until the next paint — so the
+    // chart repaints ONCE with the fresh limits AND the fresh markers.
+    drone_display_.set_gate_overlay(build_gate_overlay());
+
+    std::array<GateVerdict, MAX_GATE_VERDICTS> out{};
+    size_t n = 0;
+    if (single < MAX_SWEEP_WINDOWS) {
+        const size_t avail = static_cast<size_t>(sweep_[single].gate_verdict_count);
+        for (size_t i = 0; i < per_band && n < MAX_GATE_VERDICTS && i < avail; ++i) {
+            out[n++] = sweep_[single].gate_verdicts[i];
+        }
+    }
+    if (dual) {
+        const size_t avail = static_cast<size_t>(sweep_[w1].gate_verdict_count);
+        for (size_t i = 0; i < per_band && n < MAX_GATE_VERDICTS && i < avail; ++i) {
+            out[n++] = sweep_[w1].gate_verdicts[i];
+        }
+    }
+    // set_gate_verdicts() compares against what is already stored and raises
+    // DIRTY_SPEC ONLY on a real change → an unchanged pass costs a handful of
+    // field comparisons and no repaint.
+    drone_display_.set_gate_verdicts(out.data(), n);
 }
 
 uint8_t DroneScannerUI::pair_first(uint8_t idx) const noexcept {
@@ -2210,11 +2412,11 @@ void DroneScannerUI::SweepWindow::init(FreqHz start, FreqHz end, FreqHz step) no
 
 void DroneScannerUI::SweepWindow::reset() noexcept {
     memset(composite, 0, COMPOSITE_SIZE);
-    // Overlay max-hold must die with the bar max-hold: both are per-pass
-    // accumulators and the display applies the SAME EMA to each, so a
-    // surviving envelope byte from the previous pass would sit above the
-    // zeroed bars and break the env >= bar invariant for one pass.
-    memset(composite_env, 0, COMPOSITE_SIZE);
+    // GATE VERDICTS are per-pass too: a marker whose emission was measured in
+    // the PREVIOUS pass would be drawn against this pass's fresh bars (same
+    // window range, different max-hold) and read as a stale/false gate result.
+    // Cleared here — reset() is the ONE pass-start choke point.
+    gate_verdict_count = 0;
     f_center = f_center_ini;
     pixel_index = 0;
     pixel_max = 0;
@@ -2268,31 +2470,12 @@ void DroneScannerUI::SweepWindow::process_bins(
     if (effective_bin_size == 0 && step_hz != 0) {
         effective_bin_size = step_hz / FFT_SWEEP_USABLE_BINS;
     }
-    // ---- SCANNER-VIEW ENVELOPE (source for the overlay projection below) ----
-    // Byte-identical to the detector's pre-shape smoothing: the SAME helper
-    // (compute_envelope_frame) with the SAME sweep constants, so the two
-    // sidebands stay independent runs and the DC notch is never bridged.
-    // That helper fills only [FFT_EDGE_SKIP_NARROW .. 119] and
-    // [136 .. 255-FFT_EDGE_SKIP_NARROW]; the mapper below additionally
-    // visits the rolloff bins 2..5 and 250..253 (the display paints the
-    // window fully — detection gating lives exclusively in the scanner), so
-    // those are defined as raw. Every index the mapper can read is therefore
-    // written on THIS frame: no stale scratch can ever be max-held in.
-    // Computed UNCONDITIONALLY (even with the scanner's smoothing flag off):
-    // the display-side max-hold must cover the WHOLE pass, or toggling the
-    // overlay mid-pass would restart env's max-hold while the bars keep theirs
-    // and break the env >= bar invariant until the next persistence reset.
-    // Stack: ~0 bytes (file-scope scratch). Cost: one 3-tap pass (~236 bins).
-    compute_envelope_frame(spectrum.db.data(), s_env_scratch,
-                           FFT_EDGE_SKIP_NARROW,
-                           FFT_DC_SPIKE_START, FFT_DC_SPIKE_END);
-    for (uint8_t i = 2; i < FFT_EDGE_SKIP_NARROW; ++i) {
-        s_env_scratch[i] = spectrum.db[i];
-    }
-    for (uint16_t i = 256u - static_cast<uint16_t>(FFT_EDGE_SKIP_NARROW);
-         i <= 253u; ++i) {
-        s_env_scratch[i] = spectrum.db[i];
-    }
+    // ---- GATE-ACTIVITY SOURCE NOTE ----
+    // The slice's raw bins are ALSO handed to evaluate_gate_verdicts()
+    // (from on_sweep_spectrum, exactly on the frames the detector is charged
+    // for). Nothing is computed here for the overlay anymore: the old
+    // compute_envelope_frame() + edge-fill + second process_frame() pass are
+    // gone — see the RAM-audit note at the top of this file.
 
     if (credit_progress) {
         SweepProcessor::process_frame(
@@ -2325,34 +2508,6 @@ void DroneScannerUI::SweepWindow::process_bins(
             pixel_index_dummy,
             pixel_max_dummy,
             bins_hz_acc_dummy,
-            pixel_step_hz,
-            f_center,
-            effective_bin_size,
-            f_min,
-            f_max
-        );
-    }
-
-    // ---- SCANNER-VIEW OVERLAY PROJECTION ----
-    // The envelope image goes through the IDENTICAL mapper, with DUMMY
-    // progress state: the raw call above already credited this frame to
-    // pixel_index / bins_hz_acc, so a second real advance would complete the
-    // line early and double the scan-head pace (line_full / freq_covered
-    // would fire after half a pass). Max-hold into composite_env mirrors the
-    // bar max-hold, so overlapping slices reinforce the overlay exactly as
-    // they reinforce the bars — that is what keeps env[i] >= composite[i]
-    // column-for-column after the display applies the same EMA to both.
-    // Stack: ~12 bytes (three dummy locals, scoped, all register-allocatable).
-    {
-        uint16_t env_pixel_index = 0;
-        uint8_t env_pixel_max = 0;
-        FreqHz env_bins_hz_acc = 0;
-        SweepProcessor::process_frame(
-            s_env_scratch,
-            composite_env,
-            env_pixel_index,
-            env_pixel_max,
-            env_bins_hz_acc,
             pixel_step_hz,
             f_center,
             effective_bin_size,

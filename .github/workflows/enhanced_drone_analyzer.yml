@@ -526,44 +526,65 @@ jobs:
       - name: Check Heap Usage
         run: |
           echo "=== Checking Heap-Allocating Types ==="
+          echo "Comment lines are stripped first: this codebase documents the"
+          echo "forbidden containers by name, and those mentions are not usage."
 
+          APP=firmware/application/apps/enhanced_drone_analyzer
+          HEAP_ERRORS=0
           HEAP_WARNINGS=0
 
-          # Check for std::vector usage
-          if grep -r 'std::vector' firmware/application/apps/enhanced_drone_analyzer/*.hpp 2>/dev/null; then
-            echo "::warning title=Heap Allocation::Found std::vector usage - consider std::array for fixed-size containers"
+          # Match pipeline, comment-aware in BOTH directions:
+          #   1. drop full-line comments (leading *, // or /*) — the codebase
+          #      documents the forbidden containers by name, so mentions
+          #      inside comments are not usage;
+          #   2. strip trailing "// ..." from the surviving line and re-test —
+          #      otherwise `bool x; // ... new feature` would count as a manual
+          #      `new` (that exact line exists in scanner.hpp).
+          # A needle that survives both passes is real code.
+          code_hits() {
+            grep -rnE "$1" "$APP"/*.hpp 2>/dev/null \
+              | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(\*|//|/\*)' \
+              | sed -E 's@[[:space:]]*//.*@@' \
+              | grep -E "$1" || true
+          }
+
+          # --- HARD FAILURES (forbidden by AGENTS.md section 3) ---
+          for pattern in 'std::vector' 'std::map<' 'std::unique_ptr' 'std::shared_ptr'; do
+            HITS=$(code_hits "$pattern")
+            if [ -n "$HITS" ]; then
+              echo "$HITS"
+              echo "::error title=Heap Container::Found $pattern in a header - use std::array/fixed buffers"
+              HEAP_ERRORS=$((HEAP_ERRORS + 1))
+            fi
+          done
+
+          # Manual new/delete (allocation fails at runtime with chDbgPanic).
+          HITS=$(code_hits '\bnew |\bdelete ')
+          if [ -n "$HITS" ]; then
+            echo "$HITS"
+            echo "::error title=Dynamic Allocation::Found manual new/delete in a header - prefer RAII and stack storage"
+            HEAP_ERRORS=$((HEAP_ERRORS + 1))
+          fi
+
+          # --- WARNINGS (std::string is legal only for ui::View::title()) ---
+          HITS=$(code_hits 'std::string')
+          HITS=$(echo "$HITS" | grep -v 'std::string_view' | grep -v 'title()' \
+                   | grep -vE ':[[:space:]]*static const std::string' || true)
+          if [ -n "$HITS" ]; then
+            echo "$HITS"
+            echo "::warning title=Heap Allocation::Found std::string member outside title() - consider char arrays or string_view"
             HEAP_WARNINGS=$((HEAP_WARNINGS + 1))
           fi
 
-          # Check for std::map usage
-          if grep -r 'std::map' firmware/application/apps/enhanced_drone_analyzer/*.hpp 2>/dev/null; then
-            echo "::warning title=Heap Allocation::Found std::map usage - consider std::array or constexpr maps"
-            HEAP_WARNINGS=$((HEAP_WARNINGS + 1))
-          fi
-
-          # Check for std::string usage (can allocate)
-          if grep -r 'std::string' firmware/application/apps/enhanced_drone_analyzer/*.hpp 2>/dev/null | \
-             grep -v 'const std::string\|&' > /dev/null; then
-            echo "::warning title=Heap Allocation::Found std::string members - consider char arrays or string_view"
-            HEAP_WARNINGS=$((HEAP_WARNINGS + 1))
-          fi
-
-          # Check for std::unique_ptr / std::shared_ptr
-          if grep -r 'std::unique_ptr\|std::shared_ptr' firmware/application/apps/enhanced_drone_analyzer/*.hpp 2>/dev/null; then
-            echo "::warning title=Heap Allocation::Found smart pointers - consider stack allocation"
-            HEAP_WARNINGS=$((HEAP_WARNINGS + 1))
-          fi
-
-          # Check for dynamic allocation (new/delete)
-          if grep -rn '\bnew \|\bdelete ' firmware/application/apps/enhanced_drone_analyzer/*.hpp 2>/dev/null | \
-             grep -v '//.*new\|//.*delete' > /dev/null; then
-            echo "::error title=Dynamic Allocation::Found manual new/delete - prefer RAII and smart pointers"
+          if [ "$HEAP_ERRORS" -gt 0 ]; then
+            echo "::error title=Heap Usage Check::FAILED with $HEAP_ERRORS forbidden pattern(s)"
+            exit 1
           fi
 
           if [ "$HEAP_WARNINGS" -gt 0 ]; then
             echo "::warning title=Heap Usage Summary::Found $HEAP_WARNINGS heap-allocating patterns"
           else
-            echo "✅ No heap-allocating patterns found"
+            echo "No heap-allocating patterns found"
           fi
 
   # ==============================================
@@ -648,46 +669,80 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Check Binary Sizes
+      - name: Check Binary Sizes and RAM Regressions
         run: |
           echo "=== Checking Binary Sizes ==="
+          APP=firmware/application/apps/enhanced_drone_analyzer
+          FAIL=0
 
-          # Find all .o files in enhanced_drone_analyzer
-          if find firmware/application/apps/enhanced_drone_analyzer -name '*.o' 2>/dev/null | head -n1 > /dev/null; then
+          # ---- PART 1: object-file report (informational on a clean checkout) ----
+          # The old gate here tested `find | head -n1`, which always exits 0, and
+          # then globbed *.o in a directory that never has them before a build -
+          # so this job could never fail and never measured anything. It is now a
+          # report when objects exist, and explicitly a no-op when they do not.
+          OBJ_COUNT=$(find "$APP" -name '*.o' 2>/dev/null | wc -l)
+          if [ "$OBJ_COUNT" -gt 0 ]; then
             TOTAL_SIZE=0
             MAX_SIZE=0
-
-            for obj in firmware/application/apps/enhanced_drone_analyzer/*.o; do
-              if [ -f "$obj" ]; then
-                SIZE=$(stat -c%s "$obj" 2>/dev/null || stat -f%z "$obj" 2>/dev/null || echo "0")
-                SIZE_KB=$((SIZE / 1024))
-                TOTAL_SIZE=$((TOTAL_SIZE + SIZE))
-
-                if [ "$SIZE" -gt "$MAX_SIZE" ]; then
-                  MAX_SIZE=$SIZE
-                  MAX_FILE=$obj
-                fi
-
-                echo "$(basename $obj): ${SIZE_KB}KB"
-
-                # Warn for large files (> 50KB)
-                if [ "$SIZE_KB" -gt 50 ]; then
-                  echo "::warning title=Large Object File::$obj is ${SIZE_KB}KB"
-                fi
+            for obj in $(find "$APP" -name '*.o'); do
+              SIZE=$(stat -c%s "$obj" 2>/dev/null || stat -f%z "$obj" 2>/dev/null || echo "0")
+              SIZE_KB=$((SIZE / 1024))
+              TOTAL_SIZE=$((TOTAL_SIZE + SIZE))
+              if [ "$SIZE" -gt "$MAX_SIZE" ]; then
+                MAX_SIZE=$SIZE
+                MAX_FILE=$obj
+              fi
+              echo "$(basename $obj): ${SIZE_KB}KB"
+              if [ "$SIZE_KB" -gt 50 ]; then
+                echo "::warning title=Large Object File::$obj is ${SIZE_KB}KB"
               fi
             done
-
             TOTAL_KB=$((TOTAL_SIZE / 1024))
-            echo "Total size: ${TOTAL_KB}KB"
-
-            # Fail if total > 500KB
+            echo "Total size: ${TOTAL_KB}KB (largest: $MAX_FILE)"
             if [ "$TOTAL_KB" -gt 500 ]; then
               echo "::error title=Binary Size Too Large::Total size ${TOTAL_KB}KB exceeds 500KB limit"
-              exit 1
+              FAIL=1
             fi
           else
-            echo "⚠️ No object files found - may need to build first"
+            echo "No object files in a clean checkout - the source-level RAM"
+            echo "sentinels below are the gate (they need no build)."
           fi
+
+          # ---- PART 2: SOURCE-LEVEL RAM REGRESSION SENTINELS ----
+          # The envelope overlay that caused the 2025 "Out of Memory" panic on
+          # the Settings push was 2,176 B of static/member buffers plus a second
+          # full mapper pass per slice - none of which any job could see. These
+          # symbols must NOT come back. Lines that only document the removal are
+          # excluded (RAM audit / removed / gone / former wording).
+          for sym in composite_env s_env_scratch sweep_env_persist \
+                     sweep_env_rendered sweep2_env_persist sweep2_env_rendered \
+                     overlay_ema_update set_composite_env set_sweep2_env \
+                     COLOR_SCANNER_ENVELOPE env_shadow spectrum_envelope_scratch; do
+            HITS=$(grep -rn --include='*.cpp' --include='*.hpp' "$sym" "$APP" 2>/dev/null \
+                     | grep -viE 'removed|removal|gone|former|ram audit|replaces|removed envelope' || true)
+            if [ -n "$HITS" ]; then
+              echo "$HITS"
+              echo "::error title=RAM Regression::'$sym' is back - the removed envelope overlay must stay removed (see drone_scanner_ui.cpp RAM-audit note)"
+              FAIL=1
+            fi
+          done
+
+          # ---- PART 3: the live gate feature must stay wired ----
+          # A silent unwire (this exact class of defect: API present, no call
+          # site) makes the whole feature dead while every other check stays green.
+          for needle in "evaluate_gate_verdicts(win" "push_gate_verdicts();" \
+                        "render_gate_overlay(painter" "compute_slice_shelf("; do
+            if ! grep -rn --include='*.cpp' -F "$needle" "$APP" >/dev/null 2>&1; then
+              echo "::error title=Dead Code::'$needle' call site is gone - gate activity would be silently unwired again"
+              FAIL=1
+            fi
+          done
+
+          if [ "$FAIL" -ne 0 ]; then
+            echo "::error title=Binary Size Check::FAILED (RAM sentinel or wiring regression)"
+            exit 1
+          fi
+          echo "✅ Binary size / RAM sentinels passed"
 
   # ==============================================
   # JOB: Host Build Check
@@ -821,6 +876,22 @@ jobs:
     steps:
       - name: Check All Jobs Status
         run: |
+          # JOB RESULT WIRING — these variables were previously referenced
+          # below but never assigned, so every ${NEEDS_*} expanded to an empty
+          # string, every grep -q "failure" missed, and this job reported
+          # "CI PASSED" even when every dependency failed. needs.*.result is
+          # "success" | "failure" | "cancelled" | "skipped".
+          NEEDS_STATIC_ANALYSIS_STATUS="${{ needs.static_analysis.result }}"
+          NEEDS_CLANG_FORMAT_CHECK_STATUS="${{ needs.clang_format_check.result }}"
+          NEEDS_DEPENDENCY_CHECK_STATUS="${{ needs.dependency_check.result }}"
+          NEEDS_STACK_USAGE_CHECK_STATUS="${{ needs.stack_usage_check.result }}"
+          NEEDS_HEAP_USAGE_CHECK_STATUS="${{ needs.heap_usage_check.result }}"
+          NEEDS_MAGIC_NUMBERS_CHECK_STATUS="${{ needs.magic_numbers_check.result }}"
+          NEEDS_BINARY_SIZE_CHECK_STATUS="${{ needs.binary_size_check.result }}"
+          NEEDS_HOST_BUILD_STATUS="${{ needs.host_build.result }}"
+          NEEDS_UNIT_TESTS_STATUS="${{ needs.unit_tests.result }}"
+          NEEDS_FORMATTING_CHECK_MATRIX_STATUS="${{ needs.formatting_check_matrix.result }}"
+
           echo "## Final CI Status" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Job | Status |" >> $GITHUB_STEP_SUMMARY
@@ -844,6 +915,12 @@ jobs:
             exit 1
           elif echo "$NEEDS_UNIT_TESTS_STATUS" | grep -q "failure"; then
             echo "❌ **CI FAILED**: Unit tests failed"
+            exit 1
+          elif echo "$NEEDS_HEAP_USAGE_CHECK_STATUS" | grep -q "failure"; then
+            echo "❌ **CI FAILED**: Heap usage check - a forbidden allocation pattern is back"
+            exit 1
+          elif echo "$NEEDS_BINARY_SIZE_CHECK_STATUS" | grep -q "failure"; then
+            echo "❌ **CI FAILED**: Binary size / RAM sentinel - a removed buffer or an unwired call site is back"
             exit 1
           elif echo "$NEEDS_CLANG_FORMAT_CHECK_STATUS" | grep -q "failure"; then
             # Formatting issues don't fail the CI, just warn
