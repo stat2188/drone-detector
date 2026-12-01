@@ -561,12 +561,21 @@ constexpr uint32_t AUDIO_ALERT_LONG_GAP_MS = 50;
 // NOT enforced anywhere — a build can grow far past them and stay green.
 // The enforced RAM guards in this app are the static_asserts in
 // drone_scanner_ui.hpp (SWEEP_ARRAY_BUDGET_BYTES and the sizeof(SweepWindow)
-// budget), plus the runtime heap PROBE before nav_.push<DroneSettingsView>()
-// in drone_scanner_ui.cpp — a chHeapAlloc()/chHeapFree() of the exact byte
-// count the push needs, NOT a chHeapStatus() comparison: chHeapStatus() sums
-// free-list fragments only and ignores the core bump region, so a size
-// comparison against it both refused pushes the heap could satisfy and
-// admitted pushes that then died in operator new.
+// budget), plus the runtime two-stage heap PROBE before nav_.push<
+// DroneSettingsView>() in drone_scanner_ui.cpp: chHeapAlloc() of the view
+// itself (one contiguous block — the exact allocation operator new makes),
+// then free-list + chCoreStatus() for the constructor's ~260 B of small
+// pieces (View::children_ plus one transient path string) while that block
+// is held. That peak used to be ~1,010 B, dominated by the two ui::Labels
+// caption vectors (752 B); StaticLabels (drone_settings.hpp) moved the 23
+// captions into Flash, which is what turned a ~1,010 B requirement into
+// ~260 B — on a heap where 960 B of headroom did not exist. NOT a bare
+// chHeapStatus() comparison:
+// chHeapStatus() sums free-list fragments only and ignores the core bump
+// region, so a size comparison against it both refused pushes the heap could
+// satisfy and admitted pushes that then died in operator new. And NOT one
+// chHeapAlloc(sizeof + slack) either: the constructor's pieces may come from
+// any fragment, so demanding them in the same block refused pushes that fit.
 
 /**
  * @brief Static RAM the app originally budgeted (bytes) — see note above.

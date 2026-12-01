@@ -745,7 +745,7 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
             show_error(ErrorCode::HARDWARE_NOT_INITIALIZED, ERROR_DURATION_MS);
             return;
         }
-        // HEAP FEASIBILITY PROBE — OOM regression protection (RAM audit).
+        // TWO-STAGE FEASIBILITY PROBE — OOM regression protection (RAM audit).
         // DroneSettingsView is allocated as ONE contiguous block by
         // operator new → chDbgPanic("Out of Memory")
         // (firmware/common/chibios_cpp.cpp), and the arena starts at _end
@@ -753,46 +753,98 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
         // shrinks it 1:1 — this push is the first allocation big enough to
         // expose that.
         //
-        // WHY THE PREVIOUS `chHeapStatus() < sizeof(view)` TEST WAS WRONG —
+        // WHY THE ORIGINAL `chHeapStatus() < sizeof(view)` TEST WAS WRONG —
         // both field symptoms ("button does nothing" and "sometimes Out of
-        // Memory while scanning") come from it:
+        // Memory while scanning") came from it:
         //   chHeapStatus() (chheap.c:250) walks ONLY the free list, i.e.
         //   blocks previously returned by chHeapFree(). The default heap's
         //   second source is its provider h_provider = chCoreAlloc
         //   (chheap.c:76), a bump pointer over the arena that chHeapStatus()
-        //   never looks at. Hence:
-        //     * with nothing freed yet it reports ~0 ⇒ the guard refused EVERY
-        //       Settings push, and the refusal was invisible because
-        //       show_alert() only arms the timer that refresh_ui() expires —
-        //       nothing renders alert_message_;
-        //     * and it SUMS FRAGMENTS, so scan-time vector/string churn could
-        //       push the total over sizeof(view) while no single block was
-        //       that large ⇒ the push reached operator new and panicked.
+        //   never looks at. Hence it reported ~0 whenever nothing had been
+        //   freed yet (refusing EVERY push, invisibly — show_alert() has no
+        //   renderer), and it SUMS FRAGMENTS, so scan-time vector churn could
+        //   top the total over sizeof(view) while no single block was that
+        //   large (push reached operator new and panicked).
         //
-        // ASK THE ALLOCATOR INSTEAD. chHeapAlloc()/chHeapFree() run exactly
-        // the first-fit free-list walk + provider fallback that the real
-        // `new` will run (chheap.c:132), so the probe answers "is ONE
-        // contiguous block of this size available?" for both sources, instead
-        // of summing bytes that can never be contiguous. It is freed at once
-        // (coalesced back), so nothing is lost and the subsequent `new`
-        // re-takes the same block by first fit.
+        // WHY ONE `chHeapAlloc(sizeof + slack)` WAS STILL TOO STRICT:
+        //   it demanded sizeof(view) + slack in ONE contiguous block. The
+        //   view needs sizeof(DroneSettingsView) = 5,248 B contiguous (it was
+        //   5,256 B while ui::Labels members held two 12 B vector headers;
+        //   StaticLabels shrank those to pointer+count), but its constructor
+        //   takes a few SMALL pieces, which may come from ANY fragment:
+        //       View::children_ — one insert of 48 ptrs onto an empty
+        //         vector (ui_widget.cpp:275, 48 x 4 B)  = 192 B + 8 hdr
+        //       transient std::u16string built by
+        //         SettingsFileManager::load(): "SETTINGS" + '/' +
+        //         "eda_settings.txt" = 25 chars, past the 7-char SSO
+        //         (settings_manager.cpp:491)            =  52 B + 8 hdr
+        //       std::function closures                   =   0 B — every
+        //         lambda in drone_settings.cpp captures only `this` (4 B),
+        //         which fits the SSO buffer
+        //       ui::Labels captions                      =   0 B — Flash now;
+        //         they used to be 752 B here (23 entries x 32 B payload +
+        //         two block headers) and were the bulk of the old 1010 B
+        //         peak. StaticLabels (drone_settings.hpp) moved them to
+        //         .rodata because they are literals that never change.
+        //   peak ~260 B. A 5.2 KB block plus 260 B of fragments therefore
+        //   CAN host the push while a single 5,508 B request can never be
+        //   satisfied — that is the "MEM!" shown while the memory is there.
         //
-        // The slack covers the constructor's transient vectors that run AFTER
-        // the view block is taken (two ui::Labels initializer_lists +
-        // View::children_ growth ≈ 600–800 B). A NULL probe is a GUARANTEED
-        // failure, so refusing converts a certain hardfault into a message;
-        // a pass is a strong but not absolute promise (another thread could
-        // allocate in the window before the push — a few instructions).
-        constexpr size_t SETTINGS_PUSH_CTOR_SLACK_BYTES = 1024;
-        constexpr size_t SETTINGS_PUSH_NEEDED_BYTES =
-            sizeof(DroneSettingsView) + SETTINGS_PUSH_CTOR_SLACK_BYTES;
-        void* const heap_probe = chHeapAlloc(nullptr, SETTINGS_PUSH_NEEDED_BYTES);
-        if (heap_probe == nullptr) {
-            show_alert("Not enough memory for Settings", ERROR_DURATION_MS);
+        // STAGE 1 — the view: one contiguous block, tested with the very
+        //   first-fit walk + chCoreAlloc fallback the real `new` will run
+        //   (chheap.c:132). NULL here ⇒ the push is GUARANTEED to panic.
+        // STAGE 2 — the constructor: measured WHILE the view block is held,
+        //   i.e. in exactly the state the ctor will see (the probe frees the
+        //   block afterwards, so the real `new` re-takes it by first fit —
+        //   the probe is state-preserving). Small allocations may come from
+        //   anywhere, so the test is the SUM of free-list + core.
+        //
+        // 384 B is the CONSTRUCTOR's small-pieces budget, NOT a limit on the
+        // view — STAGE 1 already covers the 5,248 B block. It is the ~260 B
+        // measured peak plus ~124 B (48 %) of headroom for anything the audit
+        // missed. Direction matters: the test is `remaining >= BUDGET`, so
+        // RAISING this number makes the push refuse MORE often and never
+        // makes an infeasible push work; 960 B (the previous value) was set
+        // against an arithmetic that under-counted ui::Labels at 12 B/label
+        // (it is 32 B: Point 4 + std::string 24 + Color 2, padded) and
+        // children_ growth at 384 B (it is one exact 192 B allocation), so
+        // it demanded more than the constructor could ever use. A NULL stage
+        // is a GUARANTEED failure, so refusing converts a certain hardfault
+        // into a message; a pass is a strong but not absolute promise (another
+        // thread could allocate in the window before the push).
+        constexpr size_t SETTINGS_PUSH_CTOR_BUDGET_BYTES = 384;
+        void* const probe_block =
+            chHeapAlloc(nullptr, sizeof(DroneSettingsView));
+        bool push_is_feasible = false;
+        size_t probe_remaining = 0;
+        if (probe_block != nullptr) {
+            size_t frag_free = 0;
+            (void)chHeapStatus(nullptr, &frag_free);
+            probe_remaining = frag_free + chCoreStatus();
+            push_is_feasible =
+                (probe_remaining >= SETTINGS_PUSH_CTOR_BUDGET_BYTES);
+            chHeapFree(probe_block);
+        }
+        if (!push_is_feasible) {
+            // The two stages fail for OPPOSITE reasons (no contiguous block
+            // for the view vs. not enough small pieces for the constructor)
+            // and need opposite fixes, so the alert names which one failed
+            // and with what numbers — "MEM!" alone could not be acted on.
+            // show_alert() copies into alert_message_[MAX_TEXT_LENGTH] (32),
+            // so a stack buffer is safe and both forms fit for any realistic
+            // free/size value.
+            char mem_msg[40];
+            if (probe_block == nullptr) {
+                snprintf(mem_msg, sizeof(mem_msg), "MEM! no %uB block",
+                         static_cast<unsigned>(sizeof(DroneSettingsView)));
+            } else {
+                snprintf(mem_msg, sizeof(mem_msg), "MEM! free=%u need=%u",
+                         static_cast<unsigned>(probe_remaining), static_cast<unsigned>(SETTINGS_PUSH_CTOR_BUDGET_BYTES));
+            }
+            show_alert(mem_msg, ERROR_DURATION_MS);
             button_settings_.set_text("MEM!");
             return;
         }
-        chHeapFree(heap_probe);
         // CRITICAL: Unregister message handlers BEFORE pushing sub-view.
         // Both views register handlers for ChannelSpectrumConfig / DisplayFrameSync.
         // Without explicit unregister, MessageHandlerMap hits chDbgPanic("MsgDblReg").

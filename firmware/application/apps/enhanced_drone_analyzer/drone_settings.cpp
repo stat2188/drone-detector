@@ -137,48 +137,91 @@ void CfarModeSelector::paint(ui::Painter& painter) {
 }
 
 // ============================================================================
+// StaticLabels — Flash-backed captions (see drone_settings.hpp)
+// ============================================================================
+
+void StaticLabels::paint(ui::Painter& painter) {
+    // Byte-for-byte the ui::Labels::paint() loop (ui_widget.cpp:426): the
+    // captions are positioned from screen_pos() because this widget's own
+    // rect stays empty, exactly like ui::Labels.
+    const ui::Point origin = screen_pos();
+    for (size_t i = 0; i < count_; ++i) {
+        const Entry& entry = entries_[i];
+        painter.draw_string(
+            entry.pos + origin,
+            style().font,
+            entry.color,
+            style().background,
+            entry.text);
+    }
+}
+
+void StaticLabels::getAccessibilityText(std::string& result) {
+    result = "";
+    for (size_t i = 0; i < count_; ++i) {
+        result += entries_[i].text;
+        result += ", ";
+    }
+}
+
+void StaticLabels::getWidgetName(std::string& result) {
+    result = "StaticLabels";
+}
+
+// Caption tables, constexpr so they land in .rodata (Flash) and cost zero
+// RAM — see the StaticLabels doc. UI_POS_X/UI_POS_Y are constant
+// expressions ((int)(n * 8) / (int)(n * 16)), so a non-constant entry here
+// fails the build instead of silently growing a .bss initializer.
+constexpr StaticLabels::Entry SETTINGS_LABELS[] = {
+    // Row 2 — scan interval / volume
+    {{UI_POS_X(0), UI_POS_Y(2)}, "Int(ms):", Color::white()},
+    {{UI_POS_X(13), UI_POS_Y(2)}, "Vol:", Color::white()},
+    // Row 3 — rssi sensitivity / decrease cycles
+    {{UI_POS_X(0), UI_POS_Y(3)}, "Sens:", Color::white()},
+    {{UI_POS_X(13), UI_POS_Y(3)}, "Cyc:", Color::white()},
+    // Row 8 — frequency match radius
+    {{UI_POS_X(0), UI_POS_Y(8)}, "Mrg:", Color::white()},
+    // Row 15 — miss tolerance
+    {{UI_POS_X(11), UI_POS_Y(15)}, "Miss:", Color::white()},
+    // Row 17 — threat ladder thresholds
+    {{UI_POS_X(0), UI_POS_Y(17)}, "Lo:", Color::white()},
+    {{UI_POS_X(8), UI_POS_Y(17)}, "Md:", Color::white()},
+    {{UI_POS_X(16), UI_POS_Y(17)}, "Hi:", Color::white()},
+    {{UI_POS_X(23), UI_POS_Y(17)}, "Cr:", Color::white()},
+};
+
+constexpr StaticLabels::Entry SETTINGS_SHAPE_LABELS[] = {
+    // Row 0 — CFAR block
+    {{UI_POS_X(0), UI_POS_Y(0)}, "CFAR:", Color::white()},
+    {{UI_POS_X(12), UI_POS_Y(0)}, "Ref:", Color::white()},
+    {{UI_POS_X(18), UI_POS_Y(0)}, "Grd:", Color::white()},
+    {{UI_POS_X(23), UI_POS_Y(0)}, "Thr:", Color::white()},
+    // Row 5 — shape filter: width / ratio / margin
+    {{UI_POS_X(0), UI_POS_Y(5)}, "MaxW:", Color::white()},
+    {{UI_POS_X(8), UI_POS_Y(5)}, "Rat:", Color::white()},
+    {{UI_POS_X(15), UI_POS_Y(5)}, "Mar:", Color::white()},
+    // Row 6 — shape filter: sharpness / valley / min width
+    {{UI_POS_X(0), UI_POS_Y(6)}, "Shrp:", Color::white()},
+    {{UI_POS_X(8), UI_POS_Y(6)}, "Vly:", Color::white()},
+    {{UI_POS_X(15), UI_POS_Y(6)}, "MinW:", Color::white()},
+    // Row 7 — shape filter: flatness / symmetry
+    {{UI_POS_X(0), UI_POS_Y(7)}, "Flat:", Color::white()},
+    {{UI_POS_X(8), UI_POS_Y(7)}, "Sym:", Color::white()},
+    // Row 9 — envelope width (radius of the "Env" envelope above)
+    {{UI_POS_X(0), UI_POS_Y(9)}, "Smt:", Color::white()},
+};
+
+// ============================================================================
 // DroneSettingsView Constructor / Destructor
 // ============================================================================
 
 DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& config, DroneScanner* scanner_ptr, DroneDisplay* display) noexcept
     : ui::View()
-    , labels_({
-        // Row 2 — scan interval / volume
-        {{UI_POS_X(0), UI_POS_Y(2)}, "Int(ms):", Color::white()},
-        {{UI_POS_X(13), UI_POS_Y(2)}, "Vol:", Color::white()},
-        // Row 3 — rssi sensitivity / decrease cycles
-        {{UI_POS_X(0), UI_POS_Y(3)}, "Sens:", Color::white()},
-        {{UI_POS_X(13), UI_POS_Y(3)}, "Cyc:", Color::white()},
-        // Row 8 — frequency match radius
-        {{UI_POS_X(0), UI_POS_Y(8)}, "Mrg:", Color::white()},
-        // Row 15 — miss tolerance
-        {{UI_POS_X(11), UI_POS_Y(15)}, "Miss:", Color::white()},
-        // Row 17 — threat ladder thresholds
-        {{UI_POS_X(0), UI_POS_Y(17)}, "Lo:", Color::white()},
-        {{UI_POS_X(8), UI_POS_Y(17)}, "Md:", Color::white()},
-        {{UI_POS_X(16), UI_POS_Y(17)}, "Hi:", Color::white()},
-        {{UI_POS_X(23), UI_POS_Y(17)}, "Cr:", Color::white()},
-    })
-    , labels_shape_({
-        // Row 0 — CFAR block
-        {{UI_POS_X(0), UI_POS_Y(0)}, "CFAR:", Color::white()},
-        {{UI_POS_X(12), UI_POS_Y(0)}, "Ref:", Color::white()},
-        {{UI_POS_X(18), UI_POS_Y(0)}, "Grd:", Color::white()},
-        {{UI_POS_X(23), UI_POS_Y(0)}, "Thr:", Color::white()},
-        // Row 5 — shape filter: width / ratio / margin
-        {{UI_POS_X(0), UI_POS_Y(5)}, "MaxW:", Color::white()},
-        {{UI_POS_X(8), UI_POS_Y(5)}, "Rat:", Color::white()},
-        {{UI_POS_X(15), UI_POS_Y(5)}, "Mar:", Color::white()},
-        // Row 6 — shape filter: sharpness / valley / min width
-        {{UI_POS_X(0), UI_POS_Y(6)}, "Shrp:", Color::white()},
-        {{UI_POS_X(8), UI_POS_Y(6)}, "Vly:", Color::white()},
-        {{UI_POS_X(15), UI_POS_Y(6)}, "MinW:", Color::white()},
-        // Row 7 — shape filter: flatness / symmetry
-        {{UI_POS_X(0), UI_POS_Y(7)}, "Flat:", Color::white()},
-        {{UI_POS_X(8), UI_POS_Y(7)}, "Sym:", Color::white()},
-        // Row 9 — envelope width (radius of the "Env" envelope above)
-        {{UI_POS_X(0), UI_POS_Y(9)}, "Smt:", Color::white()},
-    })
+    // Captions come from the Flash tables above — see StaticLabels. The
+    // previous in-list ui::Labels initializers made the constructor allocate
+    // 752 B of vector payload from the same arena this view is carved out of.
+    , labels_{SETTINGS_LABELS, sizeof(SETTINGS_LABELS) / sizeof(SETTINGS_LABELS[0])}
+    , labels_shape_{SETTINGS_SHAPE_LABELS, sizeof(SETTINGS_SHAPE_LABELS) / sizeof(SETTINGS_SHAPE_LABELS[0])}
     // NOTE ON THE LAYOUT
     // ------------------
     // The view is 240x304 (the 16 px status bar is subtracted by
