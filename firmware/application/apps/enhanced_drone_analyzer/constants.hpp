@@ -561,8 +561,12 @@ constexpr uint32_t AUDIO_ALERT_LONG_GAP_MS = 50;
 // NOT enforced anywhere — a build can grow far past them and stay green.
 // The enforced RAM guards in this app are the static_asserts in
 // drone_scanner_ui.hpp (SWEEP_ARRAY_BUDGET_BYTES and the sizeof(SweepWindow)
-// budget), plus the runtime chHeapStatus() check before nav_.push<
-// DroneSettingsView>() in drone_scanner_ui.cpp.
+// budget), plus the runtime heap PROBE before nav_.push<DroneSettingsView>()
+// in drone_scanner_ui.cpp — a chHeapAlloc()/chHeapFree() of the exact byte
+// count the push needs, NOT a chHeapStatus() comparison: chHeapStatus() sums
+// free-list fragments only and ignores the core bump region, so a size
+// comparison against it both refused pushes the heap could satisfy and
+// admitted pushes that then died in operator new.
 
 /**
  * @brief Static RAM the app originally budgeted (bytes) — see note above.

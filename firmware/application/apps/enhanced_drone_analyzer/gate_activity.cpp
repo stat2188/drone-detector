@@ -405,6 +405,19 @@ uint8_t compute_slice_shelf(const uint8_t* spectrum) noexcept {
  *  rejected it (with that step's single-char label above it), grey when the
  *  chain could not evaluate it — plus a dim reference line at the shelf.
  *
+ *  @note LABEL PLACEMENT CONTRACT: a reject label is drawn for EVERY
+ *        placeable verdict — it is CLAMPED into the chart, never dropped.
+ *        The previous form gated it on `bar_y >= y0 + 8`, so a marker whose
+ *        top climbed within 8 px of the chart top silently lost its label;
+ *        because `bar_y` is recomputed from the display shelf every pass,
+ *        that is exactly what happened after the shelf was re-estimated
+ *        (report: "only the W letter is visible"). The glyph now sits one row
+ *        above the topmost pixel of everything it would cover — the marker,
+ *        the bars under its 5-px footprint and the white smoothing line over
+ *        that footprint ± its radius — i.e. above the detection peak, never
+ *        buried in a taller max-held bar and never on the spectrum — and is
+ *        clamped to stay on-chart.
+ *
  *  @param painter   UI painter.
  *  @param verdicts  Array of gate verdicts (from evaluate_candidate_gates).
  *  @param count     Number of valid verdicts (0..MAX_GATE_VERDICTS).
@@ -418,7 +431,16 @@ uint8_t compute_slice_shelf(const uint8_t* spectrum) noexcept {
  *  @param f_min,f_max Linear frequency bounds of the chart.
  *  @param noise_floor Current shelf — markers are shifted by it exactly as
  *                   the bars are, so both share one vertical scale.
- *  @note Stack: ~32 bytes. Flash: ~350 bytes. No heap, no FP.
+ *  @param composite  This band's OWN bar series (the exact buffer the band
+ *                    renderer drew its columns from), or nullptr. Used only
+ *                    to anchor the reject label ABOVE the drawn peak — see
+ *                    the label block below.
+ *  @param composite_size Number of valid columns in `composite`.
+ *  @param smooth_radius Radius of the white smoothing line (its own column
+ *                    max-envelope) — the anchor scan widens by ±radius so the
+ *                    glyph clears that line as well.
+ *  @note Stack: ~48 bytes (label anchor scan keeps ~10 ints live).
+ *        Flash: ~550 bytes. No heap, no FP.
  *  @note Column index uses the bars' OWN index space, not a w-rescale:
  *           px = (freq − f_min) * COMPOSITE_SIZE / range
  *        Rescaling by w instead would drift a marker away from its bar on
@@ -442,10 +464,18 @@ void render_gate_activity(
     FreqHz f_min,
     FreqHz f_max,
     uint8_t noise_floor,
-    uint8_t margin_gate
+    uint8_t margin_gate,
+    const uint8_t* composite,
+    size_t composite_size,
+    uint8_t smooth_radius
 ) noexcept {
     if (count != 0 && verdicts == nullptr) return;
     if (w == 0 || h == 0) return;
+
+    // Glyph box of ui::font::fixed_5x8 (Font{5, 8} — one character, so the
+    // advance equals the glyph width). Used for the clamps below only.
+    constexpr int GLYPH_W = 5;
+    constexpr int GLYPH_H = 8;
 
     const uint16_t bar_count = (static_cast<uint16_t>(COMPOSITE_SIZE) < w)
         ? static_cast<uint16_t>(COMPOSITE_SIZE)
@@ -510,17 +540,71 @@ void render_gate_activity(
 
         painter.fill_rectangle({x0 + px, bar_y, 2, drawn_h}, Color::RGB(color));
 
-        // Single-char label of the rejecting step, one 8-px glyph box above
-        // the marker — skipped when it would climb out of the chart.
-        if (v.reject_reason >= 0 && v.reject_reason < 12 && bar_y >= y0 + 8) {
-            const ShapeGateBit bit =
-                static_cast<ShapeGateBit>(1u << static_cast<uint16_t>(v.reject_reason));
-            const char* label = gate_step_label(bit);
-            painter.draw_string({x0 + px, static_cast<int>(bar_y) - 8},
-                                ui::font::fixed_5x8,
-                                Color::RGB(color), Color::black(),
-                                std::string_view(label, 1));
+        // ---- Reject label: drawn for EVERY placeable verdict ----
+        // -1 (cleared the chain) and 0x7F (not evaluated) carry no glyph.
+        if (v.reject_reason < 0 || v.reject_reason >= 12) continue;
+
+        // Anchor = the TOPMOST pixel of everything the glyph would cover:
+        // the marker itself, the bars under the glyph's 5-px footprint, and
+        // the white smoothing line over that footprint ± its radius (that
+        // line is a column-MAX envelope, so it stands at or above every bar).
+        // Anchoring on the marker alone is what put letters ON the spectrum
+        // whenever a taller max-held / EMA-persisted bar shared the column.
+        // composite == nullptr degrades to the marker top.
+        int top_y = bar_y;
+        if (composite != nullptr) {
+            const int radius = static_cast<int>(smooth_radius);
+            int lo = static_cast<int>(px) - radius;
+            int hi = static_cast<int>(px) + GLYPH_W - 1 + radius;
+            // Never read outside the columns the band actually drew.
+            const int last_valid = static_cast<int>(composite_size) - 1;
+            const int last_drawn = static_cast<int>(bar_count) - 1;
+            const int cap = (last_valid < last_drawn) ? last_valid : last_drawn;
+            if (lo < 0) lo = 0;
+            if (hi > cap) hi = cap;
+            for (int c = lo; c <= hi; ++c) {
+                uint8_t bp = composite[c];
+                bp = (bp > noise_floor)
+                    ? static_cast<uint8_t>(bp - noise_floor)
+                    : static_cast<uint8_t>(0);
+                const uint16_t bh = static_cast<uint16_t>(
+                    (static_cast<uint32_t>(bp) * static_cast<uint32_t>(h)) >> 8);
+                const uint16_t drawn = (bh > 0) ? bh : 1;
+                const int by =
+                    static_cast<int>(y0 + h) - static_cast<int>(drawn);
+                if (by < top_y) top_y = by;
+            }
         }
+
+        // Glyph top = peak − 1 px of air − 8 px box, CLAMPED into the chart.
+        // The old `bar_y >= y0 + 8` guard dropped the label instead of
+        // clamping it, which is why letters disappeared once the shelf moved
+        // the marker top up. The TOP clamp is the live one (a peak near the
+        // chart top would otherwise push the box out of the chart); the BOTTOM
+        // clamp is a safety net for a chart shorter than GLYPH_H+1 — there
+        // min_glyph_y > max_glyph_y and the top clamp simply wins.
+        int glyph_y = static_cast<int>(top_y) - GLYPH_H - 1;
+        const int min_glyph_y = static_cast<int>(y0) + 1;
+        const int max_glyph_y = static_cast<int>(y0 + h) - GLYPH_H - 1;
+        if (glyph_y < min_glyph_y) glyph_y = min_glyph_y;
+        if (max_glyph_y >= min_glyph_y && glyph_y > max_glyph_y) {
+            glyph_y = max_glyph_y;  // max_glyph_y >= min_glyph_y: still in-chart
+        }
+
+        // Horizontal clamp: the glyph must stay inside the chart width, so a
+        // verdict in the last columns is shifted left instead of being drawn
+        // past the right screen edge.
+        int glyph_x = static_cast<int>(x0) + static_cast<int>(px);
+        const int max_glyph_x = static_cast<int>(x0) + static_cast<int>(w) - GLYPH_W;
+        if (glyph_x > max_glyph_x) glyph_x = max_glyph_x;
+        if (glyph_x < static_cast<int>(x0)) glyph_x = static_cast<int>(x0);
+
+        const ShapeGateBit bit =
+            static_cast<ShapeGateBit>(1u << static_cast<uint16_t>(v.reject_reason));
+        painter.draw_string({glyph_x, glyph_y},
+                            ui::font::fixed_5x8,
+                            Color::RGB(color), Color::black(),
+                            std::string_view(gate_step_label(bit), 1));
     }
 }
 

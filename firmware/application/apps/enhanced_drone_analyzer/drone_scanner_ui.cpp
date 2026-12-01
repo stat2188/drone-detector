@@ -736,27 +736,63 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
     };
 
     button_settings_.on_select = [this](ui::Button&) {
+        // A previous OOM refusal leaves "MEM!" on this caption (see the heap
+        // probe below). refresh_ui() only runs while baseband frames arrive,
+        // so an idle scanner would never restore it — clear it on entry and
+        // re-arm it if the probe below fails again.
+        button_settings_.set_text("Set");
         if (initialization_failed_ || scanner_ptr_ == nullptr) {
             show_error(ErrorCode::HARDWARE_NOT_INITIALIZED, ERROR_DURATION_MS);
             return;
         }
-        // HEAP HEADROOM GUARD — OOM regression protection (RAM audit).
+        // HEAP FEASIBILITY PROBE — OOM regression protection (RAM audit).
         // DroneSettingsView is allocated as ONE contiguous block by
         // operator new → chDbgPanic("Out of Memory")
         // (firmware/common/chibios_cpp.cpp), and the arena starts at _end
-        // (LPC43xx_M4.ld: __heap_base__ = _end), so EVERY new .bss byte
+        // (LPC43xx_M0.ld: __heap_base__ = _end), so EVERY new .bss byte
         // shrinks it 1:1 — this push is the first allocation big enough to
-        // expose that. NECESSARY condition only: total free < sizeof(view)
-        // ⇒ the push is guaranteed to panic, so refuse it with an
-        // allocation-free on-screen alert instead. A pass is not a promise
-        // (fragmentation / constructor transients can still fail) — it only
-        // converts the certain crash into a message.
-        size_t heap_free = 0;
-        (void)chHeapStatus(nullptr, &heap_free);
-        if (heap_free < sizeof(DroneSettingsView)) {
+        // expose that.
+        //
+        // WHY THE PREVIOUS `chHeapStatus() < sizeof(view)` TEST WAS WRONG —
+        // both field symptoms ("button does nothing" and "sometimes Out of
+        // Memory while scanning") come from it:
+        //   chHeapStatus() (chheap.c:250) walks ONLY the free list, i.e.
+        //   blocks previously returned by chHeapFree(). The default heap's
+        //   second source is its provider h_provider = chCoreAlloc
+        //   (chheap.c:76), a bump pointer over the arena that chHeapStatus()
+        //   never looks at. Hence:
+        //     * with nothing freed yet it reports ~0 ⇒ the guard refused EVERY
+        //       Settings push, and the refusal was invisible because
+        //       show_alert() only arms the timer that refresh_ui() expires —
+        //       nothing renders alert_message_;
+        //     * and it SUMS FRAGMENTS, so scan-time vector/string churn could
+        //       push the total over sizeof(view) while no single block was
+        //       that large ⇒ the push reached operator new and panicked.
+        //
+        // ASK THE ALLOCATOR INSTEAD. chHeapAlloc()/chHeapFree() run exactly
+        // the first-fit free-list walk + provider fallback that the real
+        // `new` will run (chheap.c:132), so the probe answers "is ONE
+        // contiguous block of this size available?" for both sources, instead
+        // of summing bytes that can never be contiguous. It is freed at once
+        // (coalesced back), so nothing is lost and the subsequent `new`
+        // re-takes the same block by first fit.
+        //
+        // The slack covers the constructor's transient vectors that run AFTER
+        // the view block is taken (two ui::Labels initializer_lists +
+        // View::children_ growth ≈ 600–800 B). A NULL probe is a GUARANTEED
+        // failure, so refusing converts a certain hardfault into a message;
+        // a pass is a strong but not absolute promise (another thread could
+        // allocate in the window before the push — a few instructions).
+        constexpr size_t SETTINGS_PUSH_CTOR_SLACK_BYTES = 1024;
+        constexpr size_t SETTINGS_PUSH_NEEDED_BYTES =
+            sizeof(DroneSettingsView) + SETTINGS_PUSH_CTOR_SLACK_BYTES;
+        void* const heap_probe = chHeapAlloc(nullptr, SETTINGS_PUSH_NEEDED_BYTES);
+        if (heap_probe == nullptr) {
             show_alert("Not enough memory for Settings", ERROR_DURATION_MS);
+            button_settings_.set_text("MEM!");
             return;
         }
+        chHeapFree(heap_probe);
         // CRITICAL: Unregister message handlers BEFORE pushing sub-view.
         // Both views register handlers for ChannelSpectrumConfig / DisplayFrameSync.
         // Without explicit unregister, MessageHandlerMap hits chDbgPanic("MsgDblReg").
@@ -1152,6 +1188,11 @@ void DroneScannerUI::refresh_ui() noexcept {
         const SystemTime now = chTimeNow();
         if (alert_active_ && (now - alert_start_time_) >= alert_duration_ms_) {
             alert_active_ = false;
+            // The OOM path in button_settings_.on_select() borrows the alert
+            // timer to display "MEM!" on the button itself (show_alert() has no
+            // renderer). Put the caption back — a no-op for every other alert,
+            // since this is the only writer of the "Set" label.
+            button_settings_.set_text("Set");
             drone_display_.set_dirty();  // Force repaint to clear alert overlay
         }
         if (error_active_ && (now - error_start_time_) >= error_duration_ms_) {

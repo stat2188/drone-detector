@@ -412,6 +412,14 @@ public:
      *  @param w,h Chart width/height in pixels.
      *  @param f_min,f_max Frequency bounds of the chart.
      *  @param noise_floor Current noise floor (for floor line).
+     *  @param composite This band's OWN bar series (the buffer the band
+     *        renderer drew its columns from) — used to anchor each reject
+     *        label above the drawn peak. May be nullptr (label then anchors
+     *        on the marker top alone).
+     *  @param composite_size Valid columns in `composite`.
+     *  @note The member `smooth_radius_` is forwarded as well: the white
+     *        smoothing line is a (2r+1)-column max envelope of `composite`,
+     *        so a label must clear that line too, not just the bars.
      *  @note WIRED: called by render_composite_full_band() and
      *        render_composite_partial_band() as their LAST draw step (after
      *        bars and the scan-head marker), with the chart's own geometry, so
@@ -422,6 +430,8 @@ public:
      *        margin-gate line from gate_overlay_.margin_gate (when != 0), and
      *        the verdict markers (when count != 0) — so a pass with zero
      *        verdicts still shows the user what the gate was.
+     *  @note Reject labels are CLAMPED into the chart and never skipped — see
+     *        the LABEL CONTRACT on render_gate_activity().
      *  Stack: ~32 bytes (delegates to render_gate_activity). No heap.
      */
     void render_gate_overlay(
@@ -429,7 +439,9 @@ public:
         uint16_t x0, uint16_t y0,
         uint16_t w, uint16_t h,
         FreqHz f_min, FreqHz f_max,
-        uint8_t noise_floor
+        uint8_t noise_floor,
+        const uint8_t* composite,
+        size_t composite_size
     ) noexcept {
         if (gate_verdict_count_ == 0 && gate_overlay_.margin_gate == 0) return;
         render_gate_activity(
@@ -439,7 +451,10 @@ public:
             x0, y0, w, h,
             f_min, f_max,
             noise_floor,
-            gate_overlay_.margin_gate
+            gate_overlay_.margin_gate,
+            composite,
+            composite_size,
+            smooth_radius_
         );
     }
 

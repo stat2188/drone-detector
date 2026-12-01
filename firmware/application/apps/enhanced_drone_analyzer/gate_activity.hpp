@@ -261,7 +261,8 @@ constexpr size_t GATE_VERDICTS_PER_WINDOW = 4;
  *                  Documented divergence: `noise_floor` is the display's
  *                  15th-percentile floor while the detector's frame shelf is
  *                  its p25 — same user offset, ±25th-vs-15th percentile.
- * @note Stack: ~32 bytes. Flash: ~400 bytes. No heap, no FP.
+ * @note Stack: ~48 bytes (the label anchor scan keeps ~10 ints live).
+ *       Flash: ~550 bytes. No heap, no FP.
  * @note Called through DroneDisplay::render_gate_overlay(), which
  *       render_composite_full_band() / render_composite_partial_band() invoke
  *       after the bars — the chart geometry (chart_start_x/y, chart_w/h,
@@ -271,6 +272,26 @@ constexpr size_t GATE_VERDICTS_PER_WINDOW = 4;
  *       the incremental path gets its marker restored in the same call.
  * @note `count` may be 0 (limits-only call): the two reference lines are
  *       still drawn, only the marker loop is skipped.
+ * @param composite      The band's OWN bar series (the exact buffer the band
+ *                       renderer drew its columns from), or nullptr to anchor
+ *                       labels on the marker top alone.
+ * @param composite_size Number of valid columns in `composite`.
+ * @param smooth_radius  Radius of the white smoothing line. That line is the
+ *                       (2r+1)-column MAX envelope of the same bars, so it can
+ *                       stand ABOVE every bar top — a label anchored on the
+ *                       bars alone would land on it. The anchor scan below
+ *                       therefore widens by ±radius.
+ * @note LABEL CONTRACT: a rejecting step's single-char label is drawn for
+ *       EVERY placeable verdict, CLAMPED inside the chart (never dropped, never
+ *       drawn past an edge). It sits one row above the topmost pixel of
+ *       everything the glyph would cover — the marker, the bars under its
+ *       5-px footprint, and the white smoothing line over that footprint ± its
+ *       radius — i.e. above the detection peak and off the spectrum. The former
+ *       `bar_y >= y0 + 8` guard silently discarded labels whose marker top
+ *       came within 8 px of the chart top, and in DUAL-sweep mode the chart is
+ *       only 17 px tall (SPECTRUM_H 58 / 2 − WF_HEADER_H 10 − 2), so any
+ *       peak more than ~135 units above the shelf lost its letter — which is
+ *       why only the low-margin "W" (Min Width) rejections stayed visible.
  */
 void render_gate_activity(
     Painter& painter,
@@ -283,7 +304,10 @@ void render_gate_activity(
     FreqHz f_min,
     FreqHz f_max,
     uint8_t noise_floor,
-    uint8_t margin_gate
+    uint8_t margin_gate,
+    const uint8_t* composite,
+    size_t composite_size,
+    uint8_t smooth_radius
 ) noexcept;
 
 } // namespace drone_analyzer

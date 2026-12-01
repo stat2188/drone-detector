@@ -1393,7 +1393,8 @@ void DroneDisplay::render_composite_full_band(
     // shadows are invalid.
     render_gate_overlay(painter,
                         chart_start_x, chart_start_y, chart_w, chart_height,
-                        title_start, title_end, noise_floor);
+                        title_start, title_end, noise_floor,
+                        composite_data, composite_size);
 
     // Snapshot every screen-visible input — mismatch later forces full repaint.
     band.shadow_valid = true;
@@ -1656,7 +1657,8 @@ void DroneDisplay::render_composite_partial_band(
     // so this runs against a stable set otherwise.
     render_gate_overlay(painter,
                         chart_start_x, chart_start_y, chart_w, chart_height,
-                        title_start, title_end, noise_floor);
+                        title_start, title_end, noise_floor,
+                        composite_data, composite_size);
 }
 
 /// @brief Legacy entry point — delegates to full band render (compat wrapper).
