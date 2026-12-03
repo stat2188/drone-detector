@@ -1245,12 +1245,26 @@ constexpr uint8_t DEFAULT_SPECTRUM_MIN_WIDTH = 40;
 constexpr uint8_t DEFAULT_SPECTRUM_MAX_WIDTH = 110;
 
 // ============================================================================
-// Spatial smoothing radius (envelope width) — detector + sweep-chart line
+// Spatial smoothing radius (window = 2r+1) — detector + sweep-chart line
 // ============================================================================
+// ONE knob, TWO deliberately different operators (both keyed on this radius):
+//   detector (scanner.cpp → spectrum_envelope.hpp): max-of-neighbours over
+//     ±r FFT BINS — its monotone-raising invariant is what keeps a weak peak
+//     above the Step-3 margin gate, so it may only ever RAISE a valley;
+//   chart line (savitzky_golay.hpp): Savitzky-Golay fit over ±r CHART
+//     COLUMNS — a max-hold renders as flat rectangular steps from radius 2
+//     up, while a least-squares fit is what the eye reads as "smoothed". The
+//     fit is floored and clamped to the bar's own power, so the trace still
+//     never sinks below a bin (see smoothed_line_power()).
+// The granularity divergence (bins vs columns) is documented at
+// DroneDisplay::set_smooth_radius.
 
 /**
  * @brief Default smoothing radius: 1 → 3-tap window = byte-identical legacy
- *        behaviour (compute_envelope_max3 spelling of compute_envelope_max_n).
+ *        behaviour (compute_envelope_max3 spelling of compute_envelope_max_n;
+ *        the chart line's r=1 row is the matching 3-tap mean — see
+ *        savitzky_golay.hpp, a degree-2 fit through 3 points would be the
+ *        identity and smooth nothing).
  * @note Flash: 0 (constexpr). SRAM: 0. One field in ScanConfig/SettingsStruct.
  */
 constexpr uint8_t DEFAULT_SPECTRUM_SMOOTH_RADIUS = 1;
@@ -1264,10 +1278,25 @@ constexpr uint8_t SPECTRUM_SMOOTH_RADIUS_MIN = 1;
  *       <= 2*r bins and fills notches < 2r+1 bins wide (see the NOTCH-ONLY
  *       invariant in spectrum_envelope.hpp) — the range stays inside the
  *       documented-safe envelope, and the display-side white line renders
- *       the SAME radius in chart COLUMNS (Divergence (6), documented at
- *       DroneDisplay::set_smooth_radius).
+ *       the SAME radius in chart COLUMNS, with the Savitzky-Golay operator
+ *       instead of the max-hold (Divergence (6), documented at
+ *       DroneDisplay::set_smooth_radius; kernel rows in savitzky_golay.hpp
+ *       — a static_assert there caps this constant).
  */
 constexpr uint8_t SPECTRUM_SMOOTH_RADIUS_MAX = 4;
+
+/**
+ * @brief White smoothing-line lift: the 1-px trace is drawn this many pixels
+ *        ABOVE the bin (bar top) it traces, so a vertex sitting exactly on
+ *        the bar top it follows is no longer indistinguishable from the bar.
+ *        2 px also reads fine — this is the one constant to turn.
+ * @note Applied only inside smoothed_line_y() (savitzky_golay.hpp), the single
+ *       place the line's Y is computed, so both chart renderers AND the
+ *       gate-label anchor in gate_activity.cpp move together — the anchor
+ *       must reserve the same lift or reject glyphs would land on the line.
+ * @note Flash: 0 (constexpr). SRAM: 0.
+ */
+constexpr uint8_t SMOOTH_LINE_LIFT_PX = 3;
 
 /**
  * @brief Default minimum peak sharpness ratio (50-250)
