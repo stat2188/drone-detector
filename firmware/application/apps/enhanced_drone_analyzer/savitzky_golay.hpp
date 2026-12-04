@@ -97,12 +97,19 @@ inline constexpr SavitzkyGolayKernel SAVITZKY_GOLAY_KERNELS[SAVITZKY_GOLAY_MAX_R
  *      can push it below 0 or above 255, and both are artefacts of integer
  *      arithmetic, not signal.
  *   3. CLAMP: never below this column's own bar power. That keeps the line an
- *      ENVELOPE: line_power >= bar_power means smoothed_line_y() puts it
- *      SMOOTH_LINE_LIFT_PX above EVERY bin, line_active stays a superset of
- *      bar-active (no new gaps in the trace), and the gate-label anchor's
- *      "clear the line too" contract survives. The clamp binds exactly where
- *      the raw column beats the fit — local maxima and jitter tops — so peaks
- *      stay peaks and only valleys and slopes get smoothed.
+ *      ENVELOPE over the TRUE-scale bars: line_power >= bar_power means
+ *      smoothed_line_y() puts it SMOOTH_LINE_LIFT_PX above the TRUE bin, and
+ *      the gate-label anchor's "clear the line too" contract survives (the
+ *      anchor re-evaluates THIS function byte-for-byte). The clamp binds
+ *      exactly where the raw column beats the fit — local maxima and jitter
+ *      tops — so peaks stay peaks and only valleys and slopes get smoothed.
+ *      NOTE (visual raw raise, RAW_VISUAL_HEADROOM): the DRAWN bars use the
+ *      display floor (shelf − headroom), so a sub-shelf column can now
+ *      render while the line — gated on the TRUE line_power — stays inactive
+ *      there: line_active is NO LONGER a superset of bar-active. Deliberate:
+ *      the line is the source of truth and did not move with the raise; the
+ *      delta test stays EXACT because (vis, noise_floor) still determines
+ *      this function's whole floored window.
  *
  * @param data         RAW composite (pre-floor), read-only, never null here.
  * @param n            Column count the renderer drew (bar_count); every read

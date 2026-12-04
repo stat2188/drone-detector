@@ -1079,7 +1079,10 @@ constexpr uint8_t SWEEP_MAX_DETECTOR_LOOKS_PER_SLICE = 4;
 
 /**
  * @brief Noise margin for composite display floor subtraction.
- * @note render_composite suppresses bins below noise_floor + this.
+ * @note render_composite suppresses bins below the bars' DISPLAY floor
+ *       (raw_display_floor(noise_floor), i.e. RAW_VISUAL_HEADROOM units
+ *       under the shelf) + this — so a user-raised shelf can no longer push
+ *       the raw spectrum below the threshold and out of view.
  */
 constexpr uint8_t SWEEP_DISPLAY_NOISE_MARGIN = 8;
 
@@ -1297,6 +1300,44 @@ constexpr uint8_t SPECTRUM_SMOOTH_RADIUS_MAX = 4;
  * @note Flash: 0 (constexpr). SRAM: 0.
  */
 constexpr uint8_t SMOOTH_LINE_LIFT_PX = 3;
+
+/**
+ * @brief Visual-only headroom between the noise shelf and the RAW bars of the
+ *        sweep chart: the raw columns are floor-subtracted with the shelf
+ *        MINUS this many units (never below 0) — see raw_display_floor().
+ * @note WHY: the shelf is a user-facing reference the operator may raise
+ *       (set_shelf_offset, SWEEP_SHELF_OFFSET_*) to read the gate geometry,
+ *       but raising it must never push the ORIGINAL spectrum out of the
+ *       visible zone: with the headroom, bins the shelf would swallow stay
+ *       drawn, while the shelf RECALCULATION (p15 percentile + offset), the
+ *       white smoothing line and the incremental shadow all keep the TRUE
+ *       shelf — the smoothed line stays the source of truth, only the raw
+ *       rendering is lifted.
+ * @note 16 > SWEEP_SHELF_OFFSET_MAX (9): even the maximum user offset leaves
+ *       the baseline observable. EVERY power-mapped element of the raw layer
+ *       shares this display floor through raw_display_floor() — both bar
+ *       renderers, the gate markers, the label anchors and the magenta gate
+ *       line — so their relative geometry (marker top == bar top, gate line
+ *       at its true level) is unchanged; only the white line stays put.
+ * @note Flash: ~0 (inlined). SRAM: 0. No heap, no FP.
+ */
+constexpr uint8_t RAW_VISUAL_HEADROOM = 16;
+
+/**
+ * @brief The floor the sweep-chart RAW bars actually draw with: the true
+ *        shelf minus RAW_VISUAL_HEADROOM, clamped at 0.
+ * @param noise_floor True display shelf (percentile + shelf offset).
+ * @return Subtraction floor for every raw-layer element (0..255).
+ * @note Single source of truth: called by BOTH band renderers
+ *       (drone_display.cpp) and by render_gate_activity() (gate_activity.cpp)
+ *       so bars, markers, anchors and the gate line can never drift apart.
+ * @note Stack: ~0 bytes (inlined). Flash: ~16 B per call site.
+ */
+inline constexpr uint8_t raw_display_floor(uint8_t noise_floor) noexcept {
+    return (noise_floor > RAW_VISUAL_HEADROOM)
+        ? static_cast<uint8_t>(noise_floor - RAW_VISUAL_HEADROOM)
+        : uint8_t{0};
+}
 
 /**
  * @brief Default minimum peak sharpness ratio (50-250)

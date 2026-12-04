@@ -1312,11 +1312,23 @@ void DroneDisplay::render_composite_full_band(
     // noise_floor parameter allows per-band noise floor in dual-sweep mode.
     const uint8_t display_threshold = min_color_power_;
 
+    // VISUAL-ONLY raw raise (raw_display_floor(), RAW_VISUAL_HEADROOM in
+    // constants.hpp): the RAW columns draw on the shelf MINUS the headroom,
+    // so a user-raised shelf can never push the original spectrum out of the
+    // visible zone. The shelf recalculation and the white smoothing line
+    // (line_power/line_y below) keep the TRUE shelf — byte-identical to
+    // before; only bar colour/height use `vis`, and band.shadow stores that
+    // drawn `vis` (the delta test must compare what is on screen). The gate
+    // overlay shares the same display floor (render_gate_activity()).
+    const uint8_t bar_floor = raw_display_floor(noise_floor);
+
     // White SMOOTHING-LINE state: trace points are the (2r+1)-column
     // Savitzky-Golay fit of the composite (r = smooth_radius_, 0 = raw
-    // vertices), floored and clamped to the bars' own floor-subtracted scale
-    // so line >= bar tops by construction, then lifted SMOOTH_LINE_LIFT_PX
-    // above the bin instead of drawn on it.
+    // vertices), floored and clamped to the TRUE floor-subtracted bar scale
+    // (byte-identical to before the visual raw raise — the line is the
+    // source of truth and did NOT move), then lifted SMOOTH_LINE_LIFT_PX
+    // above the bin instead of drawn on it. The raised raw columns may
+    // therefore poke above the line — deliberate.
     // Stack: ~6 bytes (EnvelopeState) + ~24 bytes (fit locals) → frame stays
     // well under the 512 B budget.
     // NOTE: the second EnvelopeState (the magenta scanner-view overlay) is
@@ -1327,36 +1339,44 @@ void DroneDisplay::render_composite_full_band(
     const uint8_t radius = smooth_radius_;
 
     for (uint16_t i = 0; i < bar_count; ++i) {
-        uint8_t power = composite_data[i];
+        const uint8_t raw = composite_data[i];
 
-        // Subtract noise floor — reused for both bar color and envelope.
-        if (power > noise_floor) {
-            power -= noise_floor;
-        } else {
-            power = 0;
-        }
+        // TRUE shelf subtraction — feeds the smoothing-line fit (the source
+        // of truth) and its bar clamp. Untouched by the visual raise.
+        const uint8_t power = (raw > noise_floor)
+            ? static_cast<uint8_t>(raw - noise_floor)
+            : uint8_t{0};
+
+        // VISUAL shelf subtraction — what the raw column actually draws with
+        // (shelf minus RAW_VISUAL_HEADROOM, see raw_display_floor()).
+        const uint8_t vis = (raw > bar_floor)
+            ? static_cast<uint8_t>(raw - bar_floor)
+            : uint8_t{0};
 
         const uint16_t x = chart_start_x + i;
 
-        // Bar color from noise-subtracted power
+        // Bar color from the VISUAL power: the min_color_power_ suppression
+        // therefore starts RAW_VISUAL_HEADROOM units below the shelf and the
+        // raised shelf can no longer blank the raw trace.
         uint32_t color = COLOR_BACKGROUND;
-        if (power >= display_threshold) {
-            if (power > 200) color = COLOR_CRITICAL_THREAT;
-            else if (power > 150) color = COLOR_HIGH_THREAT;
-            else if (power > 100) color = COLOR_MEDIUM_THREAT;
+        if (vis >= display_threshold) {
+            if (vis > 200) color = COLOR_CRITICAL_THREAT;
+            else if (vis > 150) color = COLOR_HIGH_THREAT;
+            else if (vis > 100) color = COLOR_MEDIUM_THREAT;
             else color = COLOR_LOW_THREAT;
         }
 
-        const uint16_t bar_height = (static_cast<uint16_t>(power) * chart_height) >> 8;
+        const uint16_t bar_height = (static_cast<uint16_t>(vis) * chart_height) >> 8;
         const uint16_t final_height = (bar_height > 0) ? bar_height : 1;
         const uint16_t y = chart_start_y + chart_height - final_height;
 
         // LINE: floor-subtracted Savitzky-Golay fit of the 2r+1 window,
-        // clamped to this column's own bar power (line_power >= power ⇒ the
-        // trace never sinks below a bin and line_active stays a superset of
-        // bar-active), then mapped with the bars' own scale and lifted
-        // SMOOTH_LINE_LIFT_PX above the bin — a vertex drawn ON the bar top
-        // it traces was indistinguishable from the bar itself.
+        // clamped to this column's own TRUE bar power (line_power >= power —
+        // byte-identical to before; the VISUAL raise lifts only the raw
+        // columns, so a strong raw bin may now poke above the line), then
+        // mapped with the bars' own scale and lifted SMOOTH_LINE_LIFT_PX
+        // above the bin — a vertex drawn ON the bar top it traces was
+        // indistinguishable from the bar itself.
         const uint8_t line_power =
             smoothed_line_power(composite_data, bar_count, i, radius, noise_floor, power);
         const bool line_active = (line_power >= display_threshold);
@@ -1365,15 +1385,15 @@ void DroneDisplay::render_composite_full_band(
         draw_bar_with_envelope(painter, x, y, final_height, color,
                                line_y, line_active, envelope);
 
-        // Shadow = exactly what was drawn for the BAR series: the post
-        // noise-floor value fully determines color, bar height and (at
-        // radius 0) the dot of this column (1 byte/column). The line is
-        // DERIVED — never shadowed, but a pure function of these shadowed
-        // values (the fit runs on the floored series, so equal shadow windows
-        // mean an equal line — see smoothed_line_power), which is what lets
+        // Shadow = exactly what was drawn for the BAR series: the VISUAL
+        // post-floor value (1 byte/column) fully determines color, bar
+        // height and (at radius 0) the dot of this column — and, together
+        // with noise_floor, the LINE too (vis recovers the raw series: for
+        // vis > 0, raw = vis + bar_floor; for vis == 0 every fit sample
+        // floors to 0 — see smoothed_line_power), which is what lets
         // render_composite_partial_band()'s delta test compare against this
         // shadow and lose no line update.
-        band.shadow[i] = power;
+        band.shadow[i] = vis;
         // (Scanner-view envelope overlay removed — see the RAM-audit note at
         // the top of drone_scanner_ui.cpp. Gate markers are drawn BELOW, after
         // the whole bar trace.)
@@ -1549,15 +1569,25 @@ void DroneDisplay::render_composite_partial_band(
 
     const uint8_t display_threshold = min_color_power_;
     const uint8_t radius = smooth_radius_;
+    // VISUAL-ONLY raw raise: same display floor as the full path (see
+    // raw_display_floor()) — only bar colour/height use `vis`; the line fit
+    // keeps the TRUE shelf (byte-identical), while band.shadow stores the
+    // drawn `vis` so the delta test compares what is on screen.
+    const uint8_t bar_floor = raw_display_floor(noise_floor);
 
     // ---- PASS 1: mark every column whose pixels can change ----
     std::array<uint8_t, (COMPOSITE_SIZE + 7) / 8> marks{};  // 30 B, zero-init
     if (data_changed) {
         for (uint16_t j = 0; j < bar_count; ++j) {
-            uint8_t p = composite_data[j];
-            p = (p > noise_floor) ? static_cast<uint8_t>(p - noise_floor)
-                                  : static_cast<uint8_t>(0);
-            if (p == band.shadow[j]) continue;
+            // Compare the VISUAL value — exactly what the bar draw below puts
+            // on screen (raw_display_floor(), same formula as the full path):
+            // the TRUE power alone no longer determines the drawn bar, so the
+            // shadow (drawn `vis`) must be diffed against `vis`.
+            const uint8_t raw_j = composite_data[j];
+            const uint8_t vis_j = (raw_j > bar_floor)
+                ? static_cast<uint8_t>(raw_j - bar_floor)
+                : uint8_t{0};
+            if (vis_j == band.shadow[j]) continue;
             const uint16_t from =
                 (j > radius) ? static_cast<uint16_t>(j - radius) : uint16_t{0};
             uint32_t to = static_cast<uint32_t>(j) + radius + 1u;
@@ -1622,8 +1652,16 @@ void DroneDisplay::render_composite_partial_band(
     EnvelopeState env{envelope_y0, false, 0};
 
     for (uint16_t i = 0; i < bar_count; ++i) {
-        uint8_t p = composite_data[i];
-        p = (p > noise_floor) ? static_cast<uint8_t>(p - noise_floor) : static_cast<uint8_t>(0);
+        const uint8_t raw = composite_data[i];
+        // TRUE shelf subtraction — line fit + shadow (byte-identical to the
+        // full path; the shadow delta test compares THIS value).
+        uint8_t p = (raw > noise_floor) ? static_cast<uint8_t>(raw - noise_floor)
+                                       : static_cast<uint8_t>(0);
+        // VISUAL shelf subtraction — the raw column as drawn (shelf minus
+        // RAW_VISUAL_HEADROOM), identical to render_composite_full_band().
+        const uint8_t vis = (raw > bar_floor)
+            ? static_cast<uint8_t>(raw - bar_floor)
+            : uint8_t{0};
 
         // LINE series: byte-identical to the full path's columns — same fit,
         // same floor, same bar clamp, same lift (the two helpers in
@@ -1639,13 +1677,13 @@ void DroneDisplay::render_composite_partial_band(
         if (redraw) {
             const uint16_t x = chart_start_x + i;
             draw_rectangle(painter, x, chart_start_y, 1, chart_height, COLOR_BACKGROUND);
-            if (p >= display_threshold) {
+            if (vis >= display_threshold) {
                 // Same colour ladder as draw_bar_with_envelope (bar first).
                 uint32_t color = COLOR_LOW_THREAT;
-                if (p > 200)      color = COLOR_CRITICAL_THREAT;
-                else if (p > 150) color = COLOR_HIGH_THREAT;
-                else if (p > 100) color = COLOR_MEDIUM_THREAT;
-                const uint16_t bar_h_raw = (static_cast<uint16_t>(p) * chart_height) >> 8;
+                if (vis > 200)      color = COLOR_CRITICAL_THREAT;
+                else if (vis > 150) color = COLOR_HIGH_THREAT;
+                else if (vis > 100) color = COLOR_MEDIUM_THREAT;
+                const uint16_t bar_h_raw = (static_cast<uint16_t>(vis) * chart_height) >> 8;
                 const uint16_t bar_h = (bar_h_raw > 0) ? bar_h_raw : 1;
                 const uint16_t y = chart_start_y + chart_height - bar_h;
                 draw_rectangle(painter, x, y, 1, bar_h, color);
@@ -1663,12 +1701,13 @@ void DroneDisplay::render_composite_partial_band(
             }
             // Live scan-head marker column was just cleared above — re-draw
             // the white marker ON TOP (full repaint does the same: bars first,
-            // marker last). Shadow keeps the true DATA pixel (marker overdraws
-            // the screen only); restore-on-leave reads it back.
+            // marker last). Shadow keeps the DRAWN bar value (the marker
+            // overdraws the screen only); restore-on-leave re-marks the
+            // column and redraws it from the data.
             if (i == static_cast<uint16_t>(scan_head)) {
                 painter.draw_rectangle({x, chart_start_y, 1, chart_height}, Color::white());
             }
-            band.shadow[i] = p;
+            band.shadow[i] = vis;
         }
 
         // Advance line state for EVERY column — pixel-identical semantics to

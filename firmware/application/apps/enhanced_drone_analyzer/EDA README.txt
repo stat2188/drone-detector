@@ -440,16 +440,25 @@ Sweep Architecture:
   └──────────────────────────────────────────────────────┘
 
 Sweep Chart Legend (gate-activity overlay — render_gate_activity()):
-  Vertical scale is shared with the bars: everything is drawn relative to
-  the current p25 shelf, so a marker top and a bar top are the same level.
+  Vertical scale is shared with the bars: everything power-mapped is drawn
+  relative to the bars' DISPLAY floor — the p25 shelf minus
+  RAW_VISUAL_HEADROOM (16), never below 0 — so a marker top and a bar top
+  are the same level. Visual only: the shelf recalculation (percentile +
+  shelf offset) and the white smoothing line are untouched and keep the
+  TRUE shelf, so a raised shelf can no longer push the raw spectrum out of
+  view while the smoothed line stays exactly where it was.
 
-    grey line     shelf floor (noise floor) — the "0" of the overlay
-    magenta dash  Step-3 entry gate (margin_gate units above the shelf),
-                  dashed 2-on/2-off, keyed with an "M" at its left end;
-                  drawn only when the gate is set (non-zero)
+    grey line     shelf floor (noise floor) — the "0" of the chart, pinned
+                  to the bottom row (true shelf, unchanged)
+    magenta dash  Step-3 entry gate (margin_gate units above the shelf,
+                  placed on the bars' display scale), dashed 2-on/2-off,
+                  keyed with an "M" at its left end; drawn only when the
+                  gate is set (non-zero). It OVERLAYS the spectrum: the "M"
+                  key and the reject letters use a transparent background,
+                  so the line draws over the picture without eating it.
 
     2-px marker   a top-K candidate at its TRUE RF column, height = its
-                  power above the shelf:
+                  power above the bars' display floor:
                     green  = cleared the whole chain (Steps 3-11)
                     red    = a step rejected it
                     grey   = not evaluated (structurally unusable bin:

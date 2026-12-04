@@ -438,6 +438,11 @@ struct LabelGeom {
  *        overprint: bars over the footprint widened by ±radius (+1 to the
  *        left) plus the white line's own pixels over the footprint proper.
  * @param top_y  Current best (the marker's own top) — refined, never raised.
+ * @param noise_floor TRUE shelf — byte-identical to what the renderers fed
+ *        the smoothing-line fit (the line did not move with the visual raise).
+ * @param bar_floor  DISPLAY floor the bars actually draw on
+ *        (raw_display_floor(noise_floor)) — the bar-top scan must use it or
+ *        a reject letter could land on a visually raised column.
  * @param fp_lo,fp_hi Inclusive CHART column indices the glyph box covers.
  * @note The left widening (fp_lo − radius − 1) exists because the connector
  *       drawn AT the glyph's first column is built from line[fp_lo−1], whose
@@ -453,6 +458,7 @@ static int label_anchor_top(
     uint16_t bar_count,
     uint8_t smooth_radius,
     uint8_t noise_floor,
+    uint8_t bar_floor,
     uint16_t y0,
     uint16_t h,
     int fp_lo,
@@ -476,9 +482,12 @@ static int label_anchor_top(
     const int line_hi = fp_hi;
 
     for (int c = lo; c <= hi; ++c) {
-        uint8_t bp = composite[static_cast<size_t>(c)];
-        bp = (bp > noise_floor) ? static_cast<uint8_t>(bp - noise_floor)
-                                : static_cast<uint8_t>(0);
+        const uint8_t raw = composite[static_cast<size_t>(c)];
+        // Bar tops: the DISPLAY floor — byte-identical to the drawn columns
+        // (visual raw raise, raw_display_floor()).
+        const uint8_t bp = (raw > bar_floor)
+            ? static_cast<uint8_t>(raw - bar_floor)
+            : static_cast<uint8_t>(0);
         const uint16_t bh = static_cast<uint16_t>(
             (static_cast<uint32_t>(bp) * static_cast<uint32_t>(h)) >> 8);
         const uint16_t drawn = (bh > 0) ? bh : 1;
@@ -490,13 +499,18 @@ static int label_anchor_top(
             // the fit can stand ABOVE the tallest bar in the window (overshoot
             // + lift), so it is evaluated column by column, never assumed to
             // sit at bar height. cap+1 is exactly the renderers' bar_count.
+            // TRUE shelf + TRUE bar power: the line did not move with the
+            // visual raise, so its clamp must feed the unraised value.
+            const uint8_t bp_true = (raw > noise_floor)
+                ? static_cast<uint8_t>(raw - noise_floor)
+                : static_cast<uint8_t>(0);
             const uint8_t lp = smoothed_line_power(
                 composite,
                 static_cast<uint16_t>(cap + 1),
                 static_cast<uint16_t>(c),
                 smooth_radius,
                 noise_floor,
-                bp);
+                bp_true);
             const int ly = static_cast<int>(smoothed_line_y(y0, h, lp));
             if (ly < top_y) top_y = ly;
         }
@@ -581,8 +595,11 @@ static ShapeGateBit nth_failed_step(uint16_t failed_mask, uint8_t nth) noexcept 
  *                   chart_height the bars were drawn with, so the height
  *                   mapping below is byte-identical to theirs.
  *  @param f_min,f_max Linear frequency bounds of the chart.
- *  @param noise_floor Current shelf — markers are shifted by it exactly as
- *                   the bars are, so both share one vertical scale.
+ *  @param noise_floor Current shelf (TRUE) — the display floor every
+ *                   power-mapped element shares is derived from it via
+ *                   raw_display_floor(), exactly as the bars derive theirs,
+ *                   so markers and the gate line keep one vertical scale
+ *                   with the drawn columns.
  *  @param margin_gate Step-3 entry gate in units above the shelf (0 = off).
  *                   See the gate-line block below.
  *  @param glyph_log Optional OUT: the chart columns each verdict's label
@@ -651,6 +668,14 @@ void render_gate_activity(
         : w;
     const uint16_t floor_y = static_cast<uint16_t>(y0 + h - 1);  // 0-height baseline
 
+    // VISUAL-ONLY raw raise (raw_display_floor(), RAW_VISUAL_HEADROOM): the
+    // bars draw on the shelf MINUS the headroom, so every power-mapped
+    // overlay element — the gate line below, the markers and the label bar
+    // scan — shares that display floor to stay at the bars' level. The TRUE
+    // shelf still feeds the anchor fallback and the white-line scan inside
+    // label_anchor_top (the smoothed line did not move).
+    const uint8_t bar_floor = raw_display_floor(noise_floor);
+
     // Noise-floor reference line: the bars are drawn shelf-subtracted, so the
     // shelf itself IS the chart's bottom row.
     painter.draw_hline({x0, floor_y}, bar_count, Color::darker_grey());
@@ -665,7 +690,9 @@ void render_gate_activity(
     //      the line lands where the detector's real threshold sits; with no
     //      placeable verdict it degrades to `noise_floor`, the former
     //      behaviour. The delta is then mapped through the bars' own scale
-    //      RELATIVE to noise_floor and rounded to nearest — the old
+    //      RELATIVE to bar_floor — the display floor the bars actually draw
+    //      on (visual raw raise), so the gate stays at its true level
+    //      relative to the raised columns — and rounded to nearest — the old
     //      `(margin*h)>>8` truncated (10*17)>>8 == 0 at the defaults, which
     //      is exactly how the line merged with the grey floor row.
     //  (2) NEVER ON THE FLOOR ROW — pinned to >= 2 rows, so a sub-pixel
@@ -700,7 +727,7 @@ void render_gate_activity(
             ? static_cast<int32_t>(shelf_sum / shelf_n)
             : static_cast<int32_t>(noise_floor);
         int32_t above = anchor + static_cast<int32_t>(margin_gate)
-                      - static_cast<int32_t>(noise_floor);
+                      - static_cast<int32_t>(bar_floor);
         if (above < 0) above = 0;
         uint32_t gate_h =
             (static_cast<uint32_t>(above) * static_cast<uint32_t>(h) + 128u) >> 8;
@@ -711,10 +738,14 @@ void render_gate_activity(
 
         m_key_y = static_cast<int>(gate_y) - LABEL_GLYPH_H;
         if (m_key_y < static_cast<int>(y0)) m_key_y = static_cast<int>(y0);
+        // Transparent background (magenta = the draw_bitmap contract, see
+        // lcd_ili9341.cpp): the key OVERLAYS the spectrum instead of
+        // black-filling its 5x8 cell over the bars — the line must draw over
+        // the picture, never eat it.
         painter.draw_string({static_cast<uint16_t>(x0 + 1),
                              static_cast<uint16_t>(m_key_y)},
                             ui::font::fixed_5x8, Color::RGB(COLOR_GATE_FLOOR),
-                            Color::black(), std::string_view("M", 1));
+                            Color::magenta(), std::string_view("M", 1));
 
         // Dashes start past the key: "M" occupies x0+1..x0+5.
         for (uint16_t off = 6; off < bar_count;
@@ -754,11 +785,12 @@ void render_gate_activity(
         if (px64 >= static_cast<uint64_t>(bar_count)) continue;
         const uint16_t px = static_cast<uint16_t>(px64);
 
-        // Height on the bars' own scale: shelf-subtracted, ×h, ÷256 — and a
-        // 0-height marker still occupies the bottom row, exactly as
+        // Height on the bars' own scale: DISPLAY-floor-subtracted (visual raw
+        // raise — same floor the bars draw with), ×h, ÷256 — and a 0-height
+        // marker still occupies the bottom row, exactly as
         // draw_bar_with_envelope() floors final_height at 1.
-        const uint8_t p = (v.power > noise_floor)
-            ? static_cast<uint8_t>(v.power - noise_floor)
+        const uint8_t p = (v.power > bar_floor)
+            ? static_cast<uint8_t>(v.power - bar_floor)
             : static_cast<uint8_t>(0);
         const uint16_t bar_h = static_cast<uint16_t>(
             (static_cast<uint32_t>(p) * static_cast<uint32_t>(h)) >> 8);
@@ -801,7 +833,7 @@ void render_gate_activity(
         // verdict there always takes the horizontal fallback.
         int top_y = label_anchor_top(
             static_cast<int>(bar_y), composite, composite_size, bar_count,
-            smooth_radius, noise_floor, y0, h,
+            smooth_radius, noise_floor, bar_floor, y0, h,
             glyph_col, glyph_col + LABEL_GLYPH_W - 1);
 
         int glyph_y = top_y - LABEL_GLYPH_H - 1;  // one row of air above the peak
@@ -830,7 +862,7 @@ void render_gate_activity(
             // scan above, and its letters must clear those too.
             top_y = label_anchor_top(
                 static_cast<int>(bar_y), composite, composite_size, bar_count,
-                smooth_radius, noise_floor, y0, h, fp_lo, fp_hi);
+                smooth_radius, noise_floor, bar_floor, y0, h, fp_lo, fp_hi);
             glyph_y = top_y - LABEL_GLYPH_H - 1;
             if (glyph_y < min_glyph_y) glyph_y = min_glyph_y;
             if (max_glyph_y >= min_glyph_y && glyph_y > max_glyph_y) {
@@ -894,8 +926,11 @@ void render_gate_activity(
             const uint32_t color = (v.reject_reason == -1)  ? COLOR_LOW_THREAT :
                                    (v.reject_reason == 0x7F) ? COLOR_UNKNOWN_THREAT :
                                                                COLOR_CRITICAL_THREAT;
+            // Transparent background (magenta = draw_bitmap contract): a
+            // reject letter overlays the spectrum — it never black-fills
+            // its cell over the bars beneath it.
             painter.draw_string({static_cast<uint16_t>(lx), static_cast<uint16_t>(ly)},
-                                ui::font::fixed_5x8, Color::RGB(color), Color::black(),
+                                ui::font::fixed_5x8, Color::RGB(color), Color::magenta(),
                                 std::string_view(gate_step_label(bit), 1));
             placed[i] |= static_cast<uint8_t>(1u << j);
         }

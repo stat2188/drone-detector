@@ -761,24 +761,28 @@ private:
     /**
      * @brief Draw one bar column, then the white smoothing line AT THIS
      *        column, SMOOTH_LINE_LIFT_PX above the bar it traces.
-     * @note The bar keeps its own threshold-gated colour; the line is drawn
-     *       only where line_power >= threshold (a SUPERSET of bar-active at
-     *       any radius, since smoothed_line_power() clamps the fit to the
-     *       bar: line_power >= bar power), eliminating the sub-threshold
-     *       white dot line bug of the original render_composite().
+     * @note The bar keeps its own threshold-gated colour (the VISUAL power,
+     *       post raw raise); the line is drawn only where line_power >=
+     *       threshold on the TRUE scale. Since the visual raw raise the two
+     *       sets differ over the sub-shelf band (bars visible, line gated) —
+     *       deliberate, the line is the source of truth and did not move.
+     *       The original render_composite() sub-threshold white-dot-line bug
+     *       stays eliminated: line_active still gates every line pixel.
      * @param x Screen X coordinate
      * @param y Bar top Y (chart_start_y + chart_height - bar_height)
      * @param bar_height Bar height in pixels (>= 1)
      * @param color Bar color (RGB), or COLOR_BACKGROUND if below threshold
      * @param line_y Y of the smoothed trace point — from smoothed_line_y():
-     *        line power mapped with the SAME floor/scale formula as the bar,
-     *        then lifted SMOOTH_LINE_LIFT_PX above the bin and clamped into
+     *        line power mapped with the bars' height formula on the TRUE
+     *       shelf (the line did not move with the visual raw raise), then
+     *        lifted SMOOTH_LINE_LIFT_PX above the true bin and clamped into
      *        the chart (callers never compute it themselves)
-     * @param line_active line_power >= display threshold
+     * @param line_active line_power >= display threshold (TRUE scale)
      * @param state EnvelopeState of the LINE series (replayed every column)
-     * @note Radius 0 ⇒ line_power == bar power ⇒ line_y == y - LIFT and
-     *       line_active ⇔ color != BACKGROUND: the pre-feature connector's
-     *       series, drawn the lift above the bin instead of on it.
+     * @note Radius 0 ⇒ line_power == TRUE bar power ⇒ the pre-feature
+     *       connector's series, drawn SMOOTH_LINE_LIFT_PX above the TRUE bin
+     *       (line_y derives from line_power, not from the raised bar's y —
+     *       since the visual raw raise those two differ by the headroom).
      * @note Stack: ~16 bytes. Flash: ~200 bytes. No heap, no FP.
      */
     void draw_bar_with_envelope(
